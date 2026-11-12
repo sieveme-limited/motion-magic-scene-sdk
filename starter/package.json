@@ -1,0 +1,12 @@
+{
+  "name": "starter-scene",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "preview": "mm-scene preview",
+    "check": "mm-scene check",
+    "still": "mm-scene still",
+    "pack": "mm-scene pack"
+  },
+  "devDependencies": {}
+}

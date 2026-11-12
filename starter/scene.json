@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/motionmagic-scene-sdk/schema/scene-manifest.schema.json",
+  "manifestVersion": 1,
+  "id": "starter-scene",
+  "name": "Starter Scene",
+  "version": "0.1.0",
+  "summary": "Soft bands of light drifting over a deep ground, with an orange glow that comes and goes.",
+  "type": "ambient",
+  "api": 2,
+  "entry": "scene.js",
+  "preview": "preview.png",
+  "publisher": { "name": "Your name", "id": "yourhandle" },
+  "credits": [{ "name": "Your name", "role": "Design and code" }],
+  "license": "LicenseRef-MotionMagic-Contributor-1.0",
+  "capabilities": {},
+  "feeds": {},
+  "listing": { "price": "free", "tags": ["calm", "abstract"] }
+}

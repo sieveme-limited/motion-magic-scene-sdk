@@ -1,0 +1,369 @@
+{
+  "about": "Made by sdk/test/bench-looks.mjs from lib/bench.mjs; don't edit. A cost is a look's screened median in ms; null is a look the GPU gave up on (only the app sees one), which costs the most. Every look is drawn in no theme: with its params, in the palette's colors.",
+  "palette": {"ground":"#0a1428","raised":"#1b325b","blue":"#2d68bb","link":"#5b8fd6","cyan":"#06b6d4","orange":"#f87825"},
+  "cases": [
+    {
+      "name": "a crossfade menu, a slider one option shows and a plain menu: the mid-fade is the slowest",
+      "def": {
+        "id": "bench-moods",
+        "params": [
+          {"key":"size","label":"Size","min":0.1,"max":2,"default":1},
+          {"key":"mood","label":"Mood","default":1,"crossfade":true,"options":[["Calm",0],["Bright",1],["Storm",2]]},
+          {"key":"mist","label":"Mist","min":0,"max":1,"default":0.5,"when":{"mood":[2]}},
+          {"key":"style","label":"Style","default":0,"options":[["Lines",0],["Dots",1]]}
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"size":1,"mood":1,"mist":0.5,"style":0}},
+      "looks": [
+        {"name":"sliders max","params":{"size":2,"mood":1,"mist":0.5,"style":0},"cost":3},
+        {"name":"sliders min","params":{"size":0.1,"mood":1,"mist":0.5,"style":0},"cost":1},
+        {"name":"mood=Calm, sliders max","params":{"size":2,"mood":0,"mist":0.5,"style":0},"cost":2},
+        {"name":"mood=Calm, sliders min","params":{"size":0.1,"mood":0,"mist":0.5,"style":0},"cost":1},
+        {"name":"mood=Storm, sliders max","params":{"size":2,"mood":2,"mist":1,"style":0},"cost":4},
+        {"name":"mood=Storm, sliders min","params":{"size":0.1,"mood":2,"mist":0,"style":0},"cost":5},
+        {"name":"style=Dots, sliders max","params":{"size":2,"mood":1,"mist":0.5,"style":1},"cost":4.5},
+        {"name":"style=Dots, sliders min","params":{"size":0.1,"mood":1,"mist":0.5,"style":1},"cost":1}
+      ],
+      "fades": [
+        {
+          "name": "mood=Storm+Bright mid-fade, sliders min",
+          "params": {"size":0.1,"mood":2,"mist":0,"style":0},
+          "mixes": {"mood":[0,0.5,0.5]},
+          "cost": 6
+        }
+      ],
+      "extreme": {
+        "name": "mood=Storm+Bright mid-fade, sliders min",
+        "params": {"size":0.1,"mood":2,"mist":0,"style":0},
+        "mixes": {"mood":[0,0.5,0.5]}
+      }
+    },
+    {
+      "name": "ties go to the earlier option and the earlier look; a plain menu's look is the slowest",
+      "def": {
+        "id": "bench-ties",
+        "params": [
+          {"key":"size","label":"Size","min":0.1,"max":2,"default":1},
+          {"key":"mood","label":"Mood","default":1,"crossfade":true,"options":[["Calm",0],["Bright",1],["Storm",2]]},
+          {"key":"mist","label":"Mist","min":0,"max":1,"default":0.5,"when":{"mood":[2]}},
+          {"key":"style","label":"Style","default":0,"options":[["Lines",0],["Dots",1]]}
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"size":1,"mood":1,"mist":0.5,"style":0}},
+      "looks": [
+        {"name":"sliders max","params":{"size":2,"mood":1,"mist":0.5,"style":0},"cost":3},
+        {"name":"sliders min","params":{"size":0.1,"mood":1,"mist":0.5,"style":0},"cost":3},
+        {"name":"mood=Calm, sliders max","params":{"size":2,"mood":0,"mist":0.5,"style":0},"cost":3},
+        {"name":"mood=Calm, sliders min","params":{"size":0.1,"mood":0,"mist":0.5,"style":0},"cost":3},
+        {"name":"mood=Storm, sliders max","params":{"size":2,"mood":2,"mist":1,"style":0},"cost":5},
+        {"name":"mood=Storm, sliders min","params":{"size":0.1,"mood":2,"mist":0,"style":0},"cost":5},
+        {"name":"style=Dots, sliders max","params":{"size":2,"mood":1,"mist":0.5,"style":1},"cost":9},
+        {"name":"style=Dots, sliders min","params":{"size":0.1,"mood":1,"mist":0.5,"style":1},"cost":9}
+      ],
+      "fades": [
+        {
+          "name": "mood=Storm+Calm mid-fade, sliders max",
+          "params": {"size":2,"mood":2,"mist":1,"style":0},
+          "mixes": {"mood":[0.5,0,0.5]},
+          "cost": 6
+        }
+      ],
+      "extreme": {"name":"style=Dots, sliders max","params":{"size":2,"mood":1,"mist":0.5,"style":1},"mixes":{}}
+    },
+    {
+      "name": "two options with the same label are told apart by their place",
+      "def": {
+        "id": "bench-twins",
+        "params": [
+          {"key":"size","label":"Size","min":0.1,"max":2,"default":1},
+          {"key":"mood","label":"Mood","default":1,"crossfade":true,"options":[["Same",0],["Bright",1],["Same",2]]}
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"size":1,"mood":1}},
+      "looks": [
+        {"name":"sliders max","params":{"size":2,"mood":1},"cost":3},
+        {"name":"sliders min","params":{"size":0.1,"mood":1},"cost":1},
+        {"name":"mood=Same, sliders max","params":{"size":2,"mood":0},"cost":1},
+        {"name":"mood=Same, sliders min","params":{"size":0.1,"mood":0},"cost":1},
+        {"name":"mood=Same, sliders max","params":{"size":2,"mood":2},"cost":9},
+        {"name":"mood=Same, sliders min","params":{"size":0.1,"mood":2},"cost":8}
+      ],
+      "fades": [
+        {
+          "name": "mood=Same+Bright mid-fade, sliders max",
+          "params": {"size":2,"mood":2},
+          "mixes": {"mood":[0,0.5,0.5]},
+          "cost": 10
+        }
+      ],
+      "extreme": {"name":"mood=Same+Bright mid-fade, sliders max","params":{"size":2,"mood":2},"mixes":{"mood":[0,0.5,0.5]}}
+    },
+    {
+      "name": "only a crossfade menu's first 8 options have a share",
+      "def": {
+        "id": "bench-nine",
+        "params": [
+          {
+            "key": "mood",
+            "label": "Mood",
+            "default": 0,
+            "crossfade": true,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6],["O7",7],["O8",8]]
+          }
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"mood":0}},
+      "looks": [
+        {"name":"sliders max","params":{"mood":0},"cost":1},
+        {"name":"sliders min","params":{"mood":0},"cost":1},
+        {"name":"mood=O1, sliders max","params":{"mood":1},"cost":1},
+        {"name":"mood=O1, sliders min","params":{"mood":1},"cost":1},
+        {"name":"mood=O2, sliders max","params":{"mood":2},"cost":1},
+        {"name":"mood=O2, sliders min","params":{"mood":2},"cost":1},
+        {"name":"mood=O3, sliders max","params":{"mood":3},"cost":1},
+        {"name":"mood=O3, sliders min","params":{"mood":3},"cost":1},
+        {"name":"mood=O4, sliders max","params":{"mood":4},"cost":1},
+        {"name":"mood=O4, sliders min","params":{"mood":4},"cost":1},
+        {"name":"mood=O5, sliders max","params":{"mood":5},"cost":1},
+        {"name":"mood=O5, sliders min","params":{"mood":5},"cost":1},
+        {"name":"mood=O6, sliders max","params":{"mood":6},"cost":1},
+        {"name":"mood=O6, sliders min","params":{"mood":6},"cost":1},
+        {"name":"mood=O7, sliders max","params":{"mood":7},"cost":50},
+        {"name":"mood=O7, sliders min","params":{"mood":7},"cost":50},
+        {"name":"mood=O8, sliders max","params":{"mood":8},"cost":99},
+        {"name":"mood=O8, sliders min","params":{"mood":8},"cost":99}
+      ],
+      "fades": [
+        {
+          "name": "mood=O7+O0 mid-fade, sliders max",
+          "params": {"mood":7},
+          "mixes": {"mood":[0.5,0,0,0,0,0,0,0.5]},
+          "cost": 120
+        }
+      ],
+      "extreme": {"name":"mood=O7+O0 mid-fade, sliders max","params":{"mood":7},"mixes":{"mood":[0.5,0,0,0,0,0,0,0.5]}}
+    },
+    {
+      "name": "two crossfade menus: each ranks its options by the looks alone, never by the other's mid-fade",
+      "def": {
+        "id": "bench-two",
+        "params": [
+          {"key":"size","label":"Size","min":0.1,"max":2,"default":1},
+          {"key":"mood","label":"Mood","default":0,"crossfade":true,"options":[["Calm",0],["Storm",1]]},
+          {"key":"tint","label":"Tint","default":0,"crossfade":true,"options":[["Warm",0],["Cold",1]]}
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"size":1,"mood":0,"tint":0}},
+      "looks": [
+        {"name":"sliders max","params":{"size":2,"mood":0,"tint":0},"cost":1},
+        {"name":"sliders min","params":{"size":0.1,"mood":0,"tint":0},"cost":1},
+        {"name":"mood=Storm, sliders max","params":{"size":2,"mood":1,"tint":0},"cost":2},
+        {"name":"mood=Storm, sliders min","params":{"size":0.1,"mood":1,"tint":0},"cost":2},
+        {"name":"tint=Cold, sliders max","params":{"size":2,"mood":0,"tint":1},"cost":1.5},
+        {"name":"tint=Cold, sliders min","params":{"size":0.1,"mood":0,"tint":1},"cost":1.5}
+      ],
+      "fades": [
+        {
+          "name": "mood=Storm+Calm mid-fade, sliders max",
+          "params": {"size":2,"mood":1,"tint":0},
+          "mixes": {"mood":[0.5,0.5]},
+          "cost": 3
+        },
+        {
+          "name": "tint=Cold+Warm mid-fade, sliders max",
+          "params": {"size":2,"mood":0,"tint":1},
+          "mixes": {"tint":[0.5,0.5]},
+          "cost": 7
+        }
+      ],
+      "extreme": {"name":"tint=Cold+Warm mid-fade, sliders max","params":{"size":2,"mood":0,"tint":1},"mixes":{"tint":[0.5,0.5]}}
+    },
+    {
+      "name": "looks the GPU gave up on cost the most, the earlier first",
+      "def": {
+        "id": "bench-faults",
+        "params": [
+          {"key":"size","label":"Size","min":0.1,"max":2,"default":1},
+          {"key":"mood","label":"Mood","default":0,"crossfade":true,"options":[["A",0],["B",1],["C",2]]}
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"size":1,"mood":0}},
+      "looks": [
+        {"name":"sliders max","params":{"size":2,"mood":0},"cost":2},
+        {"name":"sliders min","params":{"size":0.1,"mood":0},"cost":2},
+        {"name":"mood=B, sliders max","params":{"size":2,"mood":1},"cost":null},
+        {"name":"mood=B, sliders min","params":{"size":0.1,"mood":1},"cost":3},
+        {"name":"mood=C, sliders max","params":{"size":2,"mood":2},"cost":4},
+        {"name":"mood=C, sliders min","params":{"size":0.1,"mood":2},"cost":null}
+      ],
+      "fades": [{"name":"mood=B+C mid-fade, sliders max","params":{"size":2,"mood":1},"mixes":{"mood":[0,0.5,0.5]},"cost":null}],
+      "extreme": {"name":"mood=B, sliders max","params":{"size":2,"mood":1},"mixes":{}}
+    },
+    {
+      "name": "a default theme with params of its own: every look, the defaults too, is drawn in no theme",
+      "def": {
+        "id": "bench-themed",
+        "tags": ["themeable"],
+        "defaultTheme": "tropic",
+        "params": [
+          {"key":"size","label":"Size","min":0.1,"max":2,"default":1},
+          {"key":"shore","label":"Shore","default":0,"options":[["Open sea",0],["Beach",1]]},
+          {"key":"birds","label":"Birds","min":0,"max":1,"default":0,"when":{"shore":[1]}}
+        ],
+        "themes": [
+          {"id":"sieveme","name":"sieveme"},
+          {
+            "id": "tropic",
+            "name": "Tropic",
+            "palette": {"ground":"#04141a","cyan":"#4ff0d0"},
+            "params": {"size":1.5,"shore":1,"birds":0.4}
+          }
+        ]
+      },
+      "capped": false,
+      "defaults": {"params":{"size":1,"shore":0,"birds":0}},
+      "looks": [
+        {"name":"sliders max","params":{"size":2,"shore":0,"birds":0},"cost":2},
+        {"name":"sliders min","params":{"size":0.1,"shore":0,"birds":0},"cost":1},
+        {"name":"shore=Beach, sliders max","params":{"size":2,"shore":1,"birds":1},"cost":3},
+        {"name":"shore=Beach, sliders min","params":{"size":0.1,"shore":1,"birds":0},"cost":1}
+      ],
+      "fades": [],
+      "extreme": {"name":"shore=Beach, sliders max","params":{"size":2,"shore":1,"birds":1},"mixes":{}}
+    },
+    {
+      "name": "more than 64 looks: the first 64",
+      "def": {
+        "id": "bench-many",
+        "params": [
+          {"key":"speed","label":"Speed","min":0.5,"max":3,"default":1,"when":{"m0":[1,2]}},
+          {
+            "key": "m0",
+            "label": "M",
+            "default": 0,
+            "crossfade": true,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6]]
+          },
+          {
+            "key": "m1",
+            "label": "M",
+            "default": 0,
+            "crossfade": false,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6]]
+          },
+          {
+            "key": "m2",
+            "label": "M",
+            "default": 0,
+            "crossfade": false,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6]]
+          },
+          {
+            "key": "m3",
+            "label": "M",
+            "default": 0,
+            "crossfade": false,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6]]
+          },
+          {
+            "key": "m4",
+            "label": "M",
+            "default": 0,
+            "crossfade": false,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6]]
+          },
+          {
+            "key": "m5",
+            "label": "M",
+            "default": 0,
+            "crossfade": false,
+            "options": [["O0",0],["O1",1],["O2",2],["O3",3],["O4",4],["O5",5],["O6",6]]
+          }
+        ]
+      },
+      "capped": true,
+      "defaults": {"params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0}},
+      "looks": [
+        {"name":"sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":1},
+        {"name":"sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":8},
+        {"name":"m0=O1, sliders max","params":{"speed":3,"m0":1,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":4},
+        {"name":"m0=O1, sliders min","params":{"speed":0.5,"m0":1,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":11},
+        {"name":"m0=O2, sliders max","params":{"speed":3,"m0":2,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":7},
+        {"name":"m0=O2, sliders min","params":{"speed":0.5,"m0":2,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":3},
+        {"name":"m0=O3, sliders max","params":{"speed":1,"m0":3,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":10},
+        {"name":"m0=O3, sliders min","params":{"speed":1,"m0":3,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":6},
+        {"name":"m0=O4, sliders max","params":{"speed":1,"m0":4,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":2},
+        {"name":"m0=O4, sliders min","params":{"speed":1,"m0":4,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":9},
+        {"name":"m0=O5, sliders max","params":{"speed":1,"m0":5,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":5},
+        {"name":"m0=O5, sliders min","params":{"speed":1,"m0":5,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":1},
+        {"name":"m0=O6, sliders max","params":{"speed":1,"m0":6,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":8},
+        {"name":"m0=O6, sliders min","params":{"speed":1,"m0":6,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"cost":4},
+        {"name":"m1=O1, sliders max","params":{"speed":1,"m0":0,"m1":1,"m2":0,"m3":0,"m4":0,"m5":0},"cost":11},
+        {"name":"m1=O1, sliders min","params":{"speed":1,"m0":0,"m1":1,"m2":0,"m3":0,"m4":0,"m5":0},"cost":7},
+        {"name":"m1=O2, sliders max","params":{"speed":1,"m0":0,"m1":2,"m2":0,"m3":0,"m4":0,"m5":0},"cost":3},
+        {"name":"m1=O2, sliders min","params":{"speed":1,"m0":0,"m1":2,"m2":0,"m3":0,"m4":0,"m5":0},"cost":10},
+        {"name":"m1=O3, sliders max","params":{"speed":1,"m0":0,"m1":3,"m2":0,"m3":0,"m4":0,"m5":0},"cost":6},
+        {"name":"m1=O3, sliders min","params":{"speed":1,"m0":0,"m1":3,"m2":0,"m3":0,"m4":0,"m5":0},"cost":2},
+        {"name":"m1=O4, sliders max","params":{"speed":1,"m0":0,"m1":4,"m2":0,"m3":0,"m4":0,"m5":0},"cost":9},
+        {"name":"m1=O4, sliders min","params":{"speed":1,"m0":0,"m1":4,"m2":0,"m3":0,"m4":0,"m5":0},"cost":5},
+        {"name":"m1=O5, sliders max","params":{"speed":1,"m0":0,"m1":5,"m2":0,"m3":0,"m4":0,"m5":0},"cost":1},
+        {"name":"m1=O5, sliders min","params":{"speed":1,"m0":0,"m1":5,"m2":0,"m3":0,"m4":0,"m5":0},"cost":8},
+        {"name":"m1=O6, sliders max","params":{"speed":1,"m0":0,"m1":6,"m2":0,"m3":0,"m4":0,"m5":0},"cost":4},
+        {"name":"m1=O6, sliders min","params":{"speed":1,"m0":0,"m1":6,"m2":0,"m3":0,"m4":0,"m5":0},"cost":11},
+        {"name":"m2=O1, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":1,"m3":0,"m4":0,"m5":0},"cost":7},
+        {"name":"m2=O1, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":1,"m3":0,"m4":0,"m5":0},"cost":3},
+        {"name":"m2=O2, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":2,"m3":0,"m4":0,"m5":0},"cost":10},
+        {"name":"m2=O2, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":2,"m3":0,"m4":0,"m5":0},"cost":6},
+        {"name":"m2=O3, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":3,"m3":0,"m4":0,"m5":0},"cost":2},
+        {"name":"m2=O3, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":3,"m3":0,"m4":0,"m5":0},"cost":9},
+        {"name":"m2=O4, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":4,"m3":0,"m4":0,"m5":0},"cost":5},
+        {"name":"m2=O4, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":4,"m3":0,"m4":0,"m5":0},"cost":1},
+        {"name":"m2=O5, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":5,"m3":0,"m4":0,"m5":0},"cost":8},
+        {"name":"m2=O5, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":5,"m3":0,"m4":0,"m5":0},"cost":4},
+        {"name":"m2=O6, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":6,"m3":0,"m4":0,"m5":0},"cost":11},
+        {"name":"m2=O6, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":6,"m3":0,"m4":0,"m5":0},"cost":7},
+        {"name":"m3=O1, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":1,"m4":0,"m5":0},"cost":3},
+        {"name":"m3=O1, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":1,"m4":0,"m5":0},"cost":10},
+        {"name":"m3=O2, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":2,"m4":0,"m5":0},"cost":6},
+        {"name":"m3=O2, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":2,"m4":0,"m5":0},"cost":2},
+        {"name":"m3=O3, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":3,"m4":0,"m5":0},"cost":9},
+        {"name":"m3=O3, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":3,"m4":0,"m5":0},"cost":5},
+        {"name":"m3=O4, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":4,"m4":0,"m5":0},"cost":1},
+        {"name":"m3=O4, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":4,"m4":0,"m5":0},"cost":8},
+        {"name":"m3=O5, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":5,"m4":0,"m5":0},"cost":4},
+        {"name":"m3=O5, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":5,"m4":0,"m5":0},"cost":11},
+        {"name":"m3=O6, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":6,"m4":0,"m5":0},"cost":7},
+        {"name":"m3=O6, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":6,"m4":0,"m5":0},"cost":3},
+        {"name":"m4=O1, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":1,"m5":0},"cost":10},
+        {"name":"m4=O1, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":1,"m5":0},"cost":6},
+        {"name":"m4=O2, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":2,"m5":0},"cost":2},
+        {"name":"m4=O2, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":2,"m5":0},"cost":9},
+        {"name":"m4=O3, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":3,"m5":0},"cost":5},
+        {"name":"m4=O3, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":3,"m5":0},"cost":1},
+        {"name":"m4=O4, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":4,"m5":0},"cost":8},
+        {"name":"m4=O4, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":4,"m5":0},"cost":4},
+        {"name":"m4=O5, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":5,"m5":0},"cost":11},
+        {"name":"m4=O5, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":5,"m5":0},"cost":7},
+        {"name":"m4=O6, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":6,"m5":0},"cost":3},
+        {"name":"m4=O6, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":6,"m5":0},"cost":10},
+        {"name":"m5=O1, sliders max","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":1},"cost":6},
+        {"name":"m5=O1, sliders min","params":{"speed":1,"m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":1},"cost":2}
+      ],
+      "fades": [
+        {
+          "name": "m0=O1+O3 mid-fade, sliders min",
+          "params": {"speed":0.5,"m0":1,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},
+          "mixes": {"m0":[0,0.5,0,0.5,0,0,0]},
+          "cost": 11
+        }
+      ],
+      "extreme": {"name":"m0=O1, sliders min","params":{"speed":0.5,"m0":1,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0},"mixes":{}}
+    }
+  ]
+}

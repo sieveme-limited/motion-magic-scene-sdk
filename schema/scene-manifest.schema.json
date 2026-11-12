@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motionmagic.sieveme.com/schema/scene-manifest-1.json",
+  "title": "Motion Magic scene manifest (scene.json)",
+  "description": "Generated from lib/catalog.mjs; mm-scene check is the authority (some rules span fields).",
+  "type": "object",
+  "required": [
+    "manifestVersion",
+    "id",
+    "name",
+    "version",
+    "summary",
+    "type",
+    "api",
+    "publisher",
+    "credits",
+    "license"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "manifestVersion": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "minLength": 3,
+      "maxLength": 40,
+      "description": "Unique scene id; equals the id in scene.js; never changes."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?$"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string"
+    },
+    "type": {
+      "enum": [
+        "ambient",
+        "music",
+        "performance"
+      ],
+      "description": "ambient: Ambient. Calm and cheap, for all day behind your work (smoke, silk, ocean). The app may draw it at a fraction of the refresh and blend up to full rate.\nmusic: Music. Drawn from the music (scope, bars, karaoke bar). Never below 60 fps and drawn on every refresh, so its shader must be cheap; the app lowers its detail, never its frame rate.\nperformance: High performance. Looks first with a smooth frame rate (the koi pond). On an idle Mac it may use the GPU and CPU where they buy quality; the busy guard still pauses it when other apps need the Mac."
+    },
+    "api": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "minAppVersion": {
+      "type": "string"
+    },
+    "entry": {
+      "const": "scene.js"
+    },
+    "preview": {
+      "const": "preview.png"
+    },
+    "publisher": {
+      "type": "object",
+      "required": [
+        "name",
+        "id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "email": {
+          "type": "string"
+        }
+      }
+    },
+    "credits": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "role": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "contributorId": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+            "description": "The handle of the contributor's sieveme.com profile; the contributor terms are accepted under it."
+          }
+        }
+      }
+    },
+    "license": {
+      "type": "string",
+      "description": "LicenseRef-MotionMagic-Contributor-1.0 to list on the marketplace; any SPDX id otherwise."
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "music": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Asked of the user. Hears what the Mac plays (levels, beat, spectrum, a 32 ms waveform), measured on the Mac and never recorded or sent. Only Music scenes may ask for it. The value is your reason, in a short sentence."
+        },
+        "music.stereo": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Left and right waveforms as well as the mix. The value is your reason, in a short sentence."
+        },
+        "feedback": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Reads its own previous frame (trails, warps). Costs one extra frame of memory. The value is your reason, in a short sentence."
+        },
+        "agents": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Runs a small JavaScript brain each frame (creatures that remember where they are), sandboxed with no network, files or clock. The value is your reason, in a short sentence."
+        },
+        "touch": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Asked of the user. Feels clicks on the desktop picture (and Feed actions) through its brain. The value is your reason, in a short sentence."
+        },
+        "location": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Asked of the user. Uses your approximate location (about 1 km) to work out the weather and daylight. The scene never sees it; only the feeds below reach it. The value is your reason, in a short sentence."
+        },
+        "full-rate": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Drawn on every refresh, never at a lower rate; detail gives way instead. Music scenes always are, without asking. The value is your reason, in a short sentence."
+        }
+      }
+    },
+    "feeds": {
+      "type": "object",
+      "description": "param key -> feed",
+      "additionalProperties": {
+        "enum": [
+          "clock.day",
+          "clock.hour",
+          "clock.sunHour",
+          "clock.sunLatitude",
+          "sky.moonPhase",
+          "daylight.sun",
+          "weather.cloud",
+          "weather.rain",
+          "weather.snow",
+          "weather.hail",
+          "weather.lying",
+          "weather.ice",
+          "weather.storm",
+          "weather.fog",
+          "weather.heat",
+          "weather.tornado",
+          "weather.severe",
+          "weather.wind"
+        ]
+      }
+    },
+    "listing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "price": {
+          "enum": [
+            "credit",
+            "free",
+            "included"
+          ],
+          "description": "The price the maker proposes: free. Every published scene is free today, so credit (kept for a later paid version of the contributor terms) is refused for a listing; included (built into the app) is sieveme's alone."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "builtIn": {
+      "type": "boolean",
+      "description": "Only the app's own scene manifests may say this; a package that does is refused."
+    }
+  }
+}

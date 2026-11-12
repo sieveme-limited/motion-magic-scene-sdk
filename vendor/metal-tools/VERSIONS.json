@@ -1,0 +1,30 @@
+{
+  "tools": {
+    "glslang": "16.6.0",
+    "spirvCross": "Timestamp: 2026-09-16T11:27:19"
+  },
+  "sources": {
+    "glslang": "16.6.0@e1b562a8bed273a02f30b59b66a5d499793cede5",
+    "spirv-cross": "vulkan-sdk-1.4.363.0@f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7",
+    "emscripten": "6.0.13",
+    "cmake": "4.4.4"
+  },
+  "files": {
+    "glslang.mjs": {
+      "sha256": "c31f226780bc5b53813bc5ef99ce319c76f114e9760dee8c1917f3e0a62c2955",
+      "size": 58731
+    },
+    "glslang.wasm": {
+      "sha256": "515bb4dd0f5e7b498fb6b8fc8e7cf4e1661374ff3448607d322895d5e635a3d2",
+      "size": 2427694
+    },
+    "spirv-cross.mjs": {
+      "sha256": "62a2d3d325845b6433fe046cc5ed0367c72b6fce578fe6cc58857102cd2220bc",
+      "size": 58417
+    },
+    "spirv-cross.wasm": {
+      "sha256": "60fc4b1e851517f46eedc954a7a411b4828155a9254e38122012533238ee9673",
+      "size": 1805486
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "motionmagic-scene-sdk",
+  "version": "0.1.0",
+  "description": "Make, check and pack scenes for Motion Magic Desktop with the Magic Scene™ SDK, with an MCP server for Claude Code.",
+  "type": "module",
+  "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "repository": { "type": "git", "url": "https://github.com/sieveme-limited/motion-magic-scene-sdk" },
+  "engines": { "node": ">=22" },
+  "bin": {
+    "mm-scene": "bin/mm-scene.mjs",
+    "mm-scene-mcp": "mcp/server.mjs"
+  },
+  "files": ["bin", "lib", "mcp", "schema", "docs", "starter", "vendor"],
+  "scripts": {
+    "test": "node test/run.mjs",
+    "bench-looks": "node test/bench-looks.mjs"
+  },
+  "peerDependencies": { "playwright": ">=1.48" },
+  "peerDependenciesMeta": { "playwright": { "optional": true } }
+}

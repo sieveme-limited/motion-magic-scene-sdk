@@ -1,0 +1,649 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Motion Magic scene harness</title>
+<!-- Deterministic test renderer for mm-scene check: the scene's frag with the host header, stepped at exact times and
+     frame lengths, with the app's own music analysis on its built-in sources (lib/audio-sim.js), feedback ping-pong and
+     the scene's brain. No grain or vignette (those are the host's composite). Driven by lib/render.mjs through Playwright. -->
+<canvas id="c"></canvas>
+<script src="/host.js"></script>
+<script src="/audio-sim.js"></script>
+<script src="/flash.js"></script>
+<script>
+"use strict";
+(function () {
+  const BRAND = { ground: "#0a1428", raised: "#1b325b", blue: "#2d68bb", link: "#5b8fd6", cyan: "#06b6d4", orange: "#f87825" };
+  const registered = [];
+  window.Ambient = { registerScene: (d) => registered.push(d) };
+  const canvas = document.getElementById("c");
+  const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true, antialias: false });
+  const floatTargets = !!gl.getExtension("EXT_color_buffer_float");
+  let S = null; // the loaded scene and its GL state
+
+  const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+
+  // Music: a kind name (silence, test, demo, fast) or { kind, gain, channel, startAt, stopAt } (lib/audio-sim.js).
+  // "steady": the Test signal two seconds in, held there (music on, its levels unchanging), for the motion-timing check
+  // (E13): music-driven rates stay put, so how each frame samples them doesn't count.
+  const musicFor = (spec) => {
+    if (spec !== "steady") return MMAudio.create(typeof spec === "string" ? { kind: spec } : spec ?? {});
+    const m = MMAudio.create({ kind: "test" });
+    let f;
+    for (let i = 0; i < 120; i++) f = m.features(1 / 60);
+    const held = JSON.parse(JSON.stringify(f, (k, v) => (ArrayBuffer.isView(v) ? Array.from(v) : v)));
+    const typed = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, ArrayBuffer.isView(v) ? new v.constructor(held[k]) : held[k]]));
+    return { features: () => typed };
+  };
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  }
+  // On a GPU, GPU_TABLES is defined, as VULKAN is where the app's Metal is converted: a scene may then look up large
+  // constant tables (smoke's noise) as the app does, which software GL (SwiftShader) gives up on. The cost checks then
+  // time what the app draws: smoke, which works its noise out in WebGL as reference smoke does, measured 1.00x the
+  // reference by construction, and 0.6x with its tables (the app's --bench: 0.44x).
+  const softwareGL = /swiftshader|llvmpipe|software/i.test((() => { const x = gl.getExtension("WEBGL_debug_renderer_info"); return x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); })());
+  const FS_TOP = `#version 300 es\n${softwareGL ? "" : "#define GPU_TABLES 1\n"}precision highp float;\nout vec4 outColor;\n`;
+  function link(vs, fs) {
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "p");
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    const loc = {};
+    const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(prog, i).name.replace(/\[0\]$/, ""); loc[name] = gl.getUniformLocation(prog, name); }
+    return { prog, loc };
+  }
+
+  // The app's Metal (spirv-cross) makes GLSL's pow Metal's powr: NaN for a negative base and for pow(0, 0), and
+  // infinite for 0 to a negative power, where software GL gives a number. A whole-number literal exponent folds to
+  // multiplies there (pow(x, 2.0) is x * x, pow(v, vec3(2.0)) v * v), so every other call is drawn the Metal's way;
+  // nan() draws with this. A NaN from one also marks the pixel NaN, because a min() or clamp() after it that hides it
+  // here doesn't on a Mac's GPU.
+  const NAN = "uintBitsToFloat(0x7fc00000u)";
+  const POWR = `bool mmPowNaN = false;
+float mmPowr(float x, float y) {
+  if (x < 0.0 || (x == 0.0 && y == 0.0)) { mmPowNaN = true; return ${NAN}; }
+  return x == 0.0 && y < 0.0 ? uintBitsToFloat(0x7f800000u) : pow(x, y);
+}
+vec2 mmPowr(vec2 x, vec2 y) { return vec2(mmPowr(x.x, y.x), mmPowr(x.y, y.y)); }
+vec3 mmPowr(vec3 x, vec3 y) { return vec3(mmPowr(x.x, y.x), mmPowr(x.y, y.y), mmPowr(x.z, y.z)); }
+vec4 mmPowr(vec4 x, vec4 y) { return vec4(mmPowr(x.xy, y.xy), mmPowr(x.zw, y.zw)); }
+`;
+  function metalPow(src) {
+    src = src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (c) => c.replace(/[^\n]/g, " "));
+    for (const i of [...src.matchAll(/\bpow\s*\(/g)].map((m) => m.index).reverse()) {
+      let depth = 0, comma = -1;
+      for (let k = src.indexOf("(", i); k < src.length; k++) {
+        const c = src[k];
+        if (c === "(") depth++;
+        else if (c === "," && depth === 1) comma = k;
+        else if (c === ")" && --depth === 0) {
+          if (comma > 0 && !/^\s*(vec[234]\s*\(\s*)?[+-]?\s*\d+\.?0*\s*\)?\s*$/.test(src.slice(comma + 1, k))) src = `${src.slice(0, i)}mmPowr${src.slice(i + 3)}`;
+          break;
+        }
+      }
+    }
+    return `${src.replace(/\bvoid\s+main\s*\(\s*(void\s*)?\)/, "void mmMain()")}
+void main() { mmMain(); if (mmPowNaN) outColor = vec4(${NAN}); }
+`;
+  }
+  // nan()'s program, made when first wanted: the scene with metalPow, or the scene itself if that doesn't compile.
+  function probe() {
+    if (S.probe === undefined) {
+      try { S.probe = link(S.vs, compile(gl.FRAGMENT_SHADER, `${FS_TOP}${POWR}${metalPow(S.body)}`)); } catch { S.probe = null; }
+    }
+    return S.probe;
+  }
+  function target(w, h, float = false) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (float) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_2D, k, v);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    return { tex, fb };
+  }
+
+  // A built-in scene's params' own clocks (web/host.js turns) at a phase, by key: the form with no history, as the
+  // app's stills take them (a run here is a function of its time, with no frames before it).
+  function drifts(phase) {
+    const H = window.AMBIENT_HOST;
+    if (typeof H.closedDrift !== "function") return {};
+    return Object.fromEntries((S.def.params ?? []).filter((p) => p.drift !== undefined).map((p) => [p.key, H.closedDrift(p.drift, Number(S.params[p.key]), phase)]));
+  }
+
+  // Sets a program's ({ prog, loc }) uniforms for the frame S.last describes (with u_dt `dt` instead, if given),
+  // reading `prev` as the previous frame.
+  function bind({ prog, loc }, prev, dt = S.last.dt) {
+    const { def } = S, { phase, a } = S.last;
+    gl.useProgram(prog);
+    const f = (n, v) => loc[n] && gl.uniform1f(loc[n], v);
+    gl.uniform2f(loc.u_res ?? null, S.w, S.h);
+    f("u_scale", S.h / 1080); f("u_phase", phase); f("u_time", phase * (def.period ?? 1800)); f("u_dt", dt);
+    for (const k of Object.keys(BRAND)) if (loc[`u_${k}`]) gl.uniform3fv(loc[`u_${k}`], hex(S.palette[k]));
+    for (const [k, v] of Object.entries(S.params)) f(`u_${k}`, v);
+    for (const k of ["level", "bass", "mid", "treble", "beat", "beats", "centroid", "audio"]) f(`u_${k}`, a[k]);
+    if (loc.u_tone) gl.uniform2fv(loc.u_tone, a.tone);
+    const pad = (arr, n) => { const o = new Float32Array(n * 4); o.set(arr.subarray(0, Math.min(arr.length, n * 4))); return o; };
+    if (loc.u_spectrum4) gl.uniform4fv(loc.u_spectrum4, pad(a.spectrum, 16));
+    if (loc.u_wave4) gl.uniform4fv(loc.u_wave4, pad(a.wave, 128));
+    if (loc.u_chroma4) gl.uniform4fv(loc.u_chroma4, pad(a.chroma, 3));
+    // The music's grid and stems (scene API 2), at the frame's own time (lib/audio-sim.js's beat twin, or 0); an API
+    // 1 package may have a param of one of these names, which is then its own.
+    for (const k of ["grid", "stems", "lock"]) if (loc[`u_${k}`] && !Object.hasOwn(S.params, k)) gl.uniform4fv(loc[`u_${k}`], a[k] ?? [0, 0, 0, 0]);
+    for (const k of ["bars", "downbeat", "gridBeat"]) if (!Object.hasOwn(S.params, k)) f(`u_${k}`, a[k] ?? 0);
+    for (const p of def.params ?? []) if (p.crossfade && loc[`u_${p.key}Mix`]) gl.uniform4fv(loc[`u_${p.key}Mix`], pad(new Float32Array(S.mixes[p.key] ?? []), 2));
+    for (const [k, d] of Object.entries(drifts(phase))) f(`u_${k}Drift`, d);
+    for (const [n, arr] of [["u_waveL4", a.waveL], ["u_waveR4", a.waveR], ["u_wavePrev4", a.wavePrev], ["u_waveLPrev4", a.waveLPrev], ["u_waveRPrev4", a.waveRPrev]])
+      if (loc[n]) gl.uniform4fv(loc[n], pad(arr, 128));
+    if (loc.u_agents4 && S.brain) gl.uniform4fv(loc.u_agents4, S.noAgents ? new Float32Array(S.brain.out.length) : S.brain.out);
+    if (loc.u_prev) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, S.noFeedback ? S.black.tex : prev.tex); gl.uniform1i(loc.u_prev, 0); }
+    // A coarse-field scene: both passes take the step between samples; its own pass reads the coarse pass's texture.
+    f("u_coarseEvery", S.coarseStep ?? 1);
+    if (loc.u_coarse && S.coarseTarget) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, S.coarseTarget.tex); gl.uniform1i(loc.u_coarse, 1); }
+    // A built-in scene's images, u_image<i> on texture unit 2 + i.
+    (S.images ?? []).forEach((t, i) => {
+      if (!loc[`u_image${i}`]) return;
+      gl.activeTexture(gl.TEXTURE2 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(loc[`u_image${i}`], 2 + i);
+    });
+  }
+
+  // A built-in scene's image as the apps load it (web/runtime.js, MetalRenderer.sceneImages): 8-bit RGBA exactly as the
+  // file holds it, with mipmaps, linear and clamped to its edges.
+  async function imageTexture(url) {
+    const img = new Image();
+    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`its image ${url} did not load`)); img.src = url; });
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_2D, k, v);
+    return t;
+  }
+
+  // A coarse-field scene's coarse pass for the frame S.last describes, into its float texture (remade at a new size;
+  // read texel by texel, so NEAREST: float32 isn't filterable everywhere, and a filter it can't do makes it incomplete).
+  function drawCoarse() {
+    if (!S.coarseProg) return;
+    const H = window.AMBIENT_HOST;
+    S.coarseStep = H.coarseStep(H.coarseEvery(S.def), S.h);
+    const [cw, ch] = H.coarseSize(S.w, S.h, S.coarseStep);
+    if (!S.coarseTarget || S.coarseTarget.w !== cw || S.coarseTarget.h !== ch) {
+      if (S.coarseTarget) { gl.deleteTexture(S.coarseTarget.tex); gl.deleteFramebuffer(S.coarseTarget.fb); }
+      S.coarseTarget = { ...target(cw, ch, true), w: cw, h: ch };
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
+    bind(S.coarseProg, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, S.coarseTarget.fb);
+    gl.viewport(0, 0, cw, ch);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  const script = (src) => new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error(`${src.slice(1)} did not load`)); document.head.appendChild(s); });
+  // The header a package is drawn with: its scene API's (web/scene-api-<api>.js), as the app makes it, so a check never
+  // passes a scene the app would refuse. A built-in scene (api null) has today's /host.js, which stays the page's own.
+  async function headerHost(api) {
+    if (api === null || api === undefined) return window.AMBIENT_HOST;
+    const own = window.AMBIENT_HOST;
+    try { await script(`/scene-api-${api}.js`); return window.AMBIENT_HOST; } finally { window.AMBIENT_HOST = own; }
+  }
+
+  window.MM = {
+    /** Compiles a scene from its definition as data (`def`, functions as "[function]") with scene API `api`'s header
+     *  (null: a built-in's, today's host.js); resolves to { ok, error, def summary }. Only a scene with a brain loads its
+     *  scene.js (`url`), for the brain's code. */
+    async load({ def, url = null, images = [], api = null } = {}) {
+      if (def?.agents) {
+        registered.length = 0;
+        if (!url) return { ok: false, error: "a scene with a brain needs its scene.js" };
+        await script(url).catch(() => { throw new Error("scene.js did not load"); });
+        def = registered[0];
+      }
+      if (!def) return { ok: false, error: "registerScene was not called" };
+      let H, header;
+      try { H = await headerHost(api); } catch (e) { return { ok: false, error: `scene API ${api}: ${e.message}` }; }
+      try {
+        header = H.header(def);
+        if (def.agents && !header.includes("u_agents4")) header = header.replace("#line 1", `uniform vec4 u_agents4[${def.agents.slots}];\n#line 1`);
+        const vs = compile(gl.VERTEX_SHADER, "#version 300 es\nin vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }");
+        const body = `${header}${def.frag}`;
+        const { prog, loc } = link(vs, compile(gl.FRAGMENT_SHADER, `${FS_TOP}${body}`));
+        // A coarse-field scene's coarse pass (coarse: { every, frag }), drawn into a float texture before each frame.
+        let coarseProg = null;
+        if (def.coarse) {
+          if (!floatTargets) throw new Error("this browser can't draw coarse fields (no EXT_color_buffer_float)");
+          let cheader = H.header(def, "coarse");
+          if (def.agents && !cheader.includes("u_agents4")) cheader = cheader.replace("#line 1", `uniform vec4 u_agents4[${def.agents.slots}];\n#line 1`);
+          coarseProg = link(vs, compile(gl.FRAGMENT_SHADER, `${FS_TOP}${cheader}${def.coarse.frag}`));
+        }
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        // Images (built-in scenes only): the server gives a built-in scene's, and nothing for an added one's.
+        const want = window.AMBIENT_HOST.images ? window.AMBIENT_HOST.images(def).length : 0;
+        if (want && images.length !== want) throw new Error("images: only the app's own scenes can ship images yet");
+        const textures = [];
+        for (const u of images) textures.push(await imageTexture(u));
+        S = { def, prog, loc, vs, body, coarseProg, images: textures, probe: undefined, w: 0, h: 0, t: 0, phase: 0 };
+      } catch (e) {
+        return { ok: false, error: String(e.message || e) };
+      }
+      return { ok: true, id: def.id, feedback: !!def.feedback, agents: !!def.agents, stateless: !!def.agents?.frame, period: def.period ?? 1800, minDetail: def.minDetail ?? 0.35, themes: (def.themes ?? []).map((t) => t.id), defaultTheme: (def.themes ?? []).some((t) => t.id === def.defaultTheme) ? def.defaultTheme : (def.themes?.[0]?.id ?? null) };
+    },
+
+    /** Starts a run: size, params (defaults, then a theme's, then overrides), palette, music, crossfade shares held
+     *  part way through a fade (mixes: { menu key: [each option's share, in options order] }; all 0 otherwise), and
+     *  resources switched off to see what they buy (noFeedback: the previous frame reads black; noAgents: the brain's
+     *  slots read zero). */
+    reset({ w = 960, h = 270, theme = null, params = {}, palette = {}, audio = "silence", mixes = {}, noFeedback = false, noAgents = false } = {}) {
+      const def = S.def;
+      canvas.width = w; canvas.height = h;
+      S.w = w; S.h = h; S.t = 0; S.audio = audio; S.last = null;
+      const th = (def.themes ?? []).find((t) => t.id === theme);
+      S.params = Object.fromEntries((def.params ?? []).map((p) => [p.key, p.default]));
+      Object.assign(S.params, th?.params ?? {}, params);
+      S.palette = { ...BRAND, ...(th && th.id !== "sieveme" ? th.palette : {}), ...palette };
+      if (S.targets) for (const t of S.targets) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
+      S.targets = [target(w, h), target(w, h)];
+      S.black = S.black ?? target(1, 1);
+      S.cur = 0;
+      S.music = musicFor(audio);
+      S.mixes = mixes;
+      S.noFeedback = noFeedback; S.noAgents = noAgents;
+      // A stateless brain (frame) keeps nothing between frames.
+      S.brain = def.agents ? { st: def.agents.frame ? null : def.agents.init(), out: new Float32Array(def.agents.slots * 4) } : null;
+      return true;
+    },
+
+    /** Puts a picture to follow in as the frame before the next (the motion-timing check, E13): "texture", soft grey
+     *  blobs on a 5 pixel lattice of seeded random levels (no two places alike); "flat", a grey of their mean; or
+     *  "lighter", that grey `lift` levels lighter. Returns the texture's grey levels and their mean, row by row as thumb
+     *  reads them. Mirrors motionSeed in mac/Tests/MotionTimingChecks.swift. */
+    seed(kind = "texture", lift = 60) {
+      const w = S.w, h = S.h, cell = 5, gw = Math.floor(w / cell) + 2, gh = Math.floor(h / cell) + 2;
+      const lattice = new Float32Array(gw * gh);
+      let s = 0x9e3779b97f4a7c15n;
+      for (let i = 0; i < lattice.length; i++) {
+        s = (s * 6364136223846793005n + 1442695040888963407n) & 0xffffffffffffffffn;
+        lattice[i] = Number(s >> 40n) / 16777216;
+      }
+      const grey = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const fx = x / cell, fy = y / cell, ix = Math.floor(fx), iy = Math.floor(fy), ax = fx - ix, ay = fy - iy;
+        const sx = ax * ax * (3 - 2 * ax), sy = ay * ay * (3 - 2 * ay);
+        const v = (lattice[iy * gw + ix] * (1 - sx) + lattice[iy * gw + ix + 1] * sx) * (1 - sy) + (lattice[(iy + 1) * gw + ix] * (1 - sx) + lattice[(iy + 1) * gw + ix + 1] * sx) * sy;
+        grey[y * w + x] = Math.min(255, Math.max(0, Math.floor((0.35 + 0.6 * v) * 255)));
+      }
+      let mean = 0;
+      for (const v of grey) mean += v;
+      mean = Math.floor(mean / (w * h));
+      const px = new Uint8Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        const v = kind === "texture" ? grey[i] : kind === "lighter" ? mean + lift : mean;
+        px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = v; px[i * 4 + 3] = 255;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, S.targets[S.cur].tex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return { grey: Array.from(grey), mean };
+    },
+
+    /** Draws frames from scene time t0, each `steps[i]` seconds after the last. */
+    runSteps(t0, steps) {
+      let t = t0;
+      for (const dt of steps) { t += dt; this.frame(t, dt); }
+    },
+
+    /** Changes the music mid-run (the live preview's menu). */
+    listen(audio) { S.audio = audio; S.music = musicFor(audio); },
+
+    /** Draws one frame at scene time t (seconds) that came dt seconds after the last (phaseOverride: an exact phase). */
+    frame(t, dt, phaseOverride) {
+      const { def } = S;
+      const phase = phaseOverride ?? (t / (def.period ?? 1800)) % 1;
+      const a = S.music.features(dt);
+      if (S.brain && def.agents.frame) def.agents.frame(S.brain.out, phase, S.params, { aspect: S.w / S.h, phase, drift: drifts(phase), width: S.w, height: S.h });
+      else if (S.brain) {
+        // The engine's ticks, as the apps and the web runtime step a brain: a 120th of a second of scene time each, as
+        // many as dt holds, the rest carried (at most 2 s caught up), each with its own moment.
+        const period = def.period ?? 1800;
+        S.brain.carry = Math.min((S.brain.carry ?? 0) + Math.max(0, dt), 2);
+        while (S.brain.carry >= 1 / 120 - 1e-9) {
+          S.brain.carry -= 1 / 120;
+          def.agents.step(S.brain.st, 1 / 120, S.params, { aspect: S.w / S.h, phase: (((phase - Math.max(0, S.brain.carry) / period) % 1) + 1) % 1, touches: [] });
+        }
+        def.agents.write(S.brain.st, S.brain.out, S.params);
+      }
+      const prev = S.targets[S.cur], next = S.targets[1 - S.cur];
+      S.last = { phase, dt, a };
+      drawCoarse();
+      bind(S, prev);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fb);
+      gl.viewport(0, 0, S.w, S.h);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      S.cur = 1 - S.cur;
+      S.t = t;
+    },
+
+    /** The last frame drawn again into a float target, with the same previous frame and pow as the app's Metal draws it
+     *  (metalPow), or with no time passing (dt: 0, the picture standing still): the share of pixels that are NaN or
+     *  infinite (black or garbage on a Mac), the share over 1 before the display clamps them, and whether it drew
+     *  with Metal's pow (powr). */
+    nan({ dt } = {}) {
+      if (!floatTargets || !S.last) return null;
+      const ft = target(S.w, S.h, true);
+      const p = probe() ?? S;
+      bind(p, S.targets[1 - S.cur], dt);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, ft.fb);
+      gl.viewport(0, 0, S.w, S.h);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const px = new Float32Array(S.w * S.h * 4);
+      gl.readPixels(0, 0, S.w, S.h, gl.RGBA, gl.FLOAT, px);
+      gl.deleteTexture(ft.tex); gl.deleteFramebuffer(ft.fb);
+      let bad = 0, over = 0;
+      for (let i = 0; i < px.length; i += 4) {
+        if (!Number.isFinite(px[i]) || !Number.isFinite(px[i + 1]) || !Number.isFinite(px[i + 2])) bad++;
+        else if (px[i] > 1.0001 || px[i + 1] > 1.0001 || px[i + 2] > 1.0001) over++;
+      }
+      const n = S.w * S.h;
+      return { nonFinite: bad / n, overOne: over / n, powr: p !== S };
+    },
+
+    /** One pass over the frame: the share of pixels at 255 in any channel (clipped), the share in patches of muddy
+     *  copper (what an RGB mix of orange with blue gives), and the 5th and 95th percentile of relative luminance with
+     *  their contrast ratio. */
+    stats() {
+      const px = this.pixels(), n = S.w * S.h;
+      // Orange faded in by opacity over the background stays on the line from the background to orange; mixed with a
+      // blue it leaves that line toward blue (smoke's rejected copper). The background is the ground, the raised colour
+      // or anything between; a copper-hued pixel mid-way along and well off every such line is copper.
+      const O = hex(S.palette.orange), G0 = hex(S.palette.ground), G1 = hex(S.palette.raised);
+      const lines = [0, 0.25, 0.5, 0.75, 1].map((k) => { const G = G0.map((g, i) => g + k * (G1[i] - g)); const D = [O[0] - G[0], O[1] - G[1], O[2] - G[2]]; return { G, D, DD: D[0] * D[0] + D[1] * D[1] + D[2] * D[2] || 1 }; });
+      const offAll = (r, g, b) => lines.every(({ G, D, DD }) => {
+        const P = [r / 255 - G[0], g / 255 - G[1], b / 255 - G[2]];
+        const t = (P[0] * D[0] + P[1] * D[1] + P[2] * D[2]) / DD;
+        return t > 0.1 && t < 0.9 && Math.hypot(P[0] - t * D[0], P[1] - t * D[1], P[2] - t * D[2]) > 0.08;
+      });
+      const lin = (c) => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+      const hist = new Uint32Array(1001);
+      const copper = new Uint8Array(n);
+      let clip = 0;
+      for (let i = 0, p = 0; i < px.length; i += 4, p++) {
+        const r = px[i], g = px[i + 1], b = px[i + 2];
+        if (r === 255 || g === 255 || b === 255) clip++;
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), v = mx / 255, sat = mx ? (mx - mn) / mx : 0;
+        if (v >= 0.2 && sat >= 0.12 && sat < 0.62 && mx === r) {
+          const hue = (60 * (g - b)) / Math.max(1, mx - mn);
+          if (hue >= -40 && hue <= 40 && offAll(r, g, b)) copper[p] = 1;
+        }
+        hist[Math.round((0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)) * 1000)]++;
+      }
+      // Muddy copper is a patch: a copper pixel counts where copper fills at least half the square around it, a twelfth
+      // of the frame's height across (5 px at least). Light added over navy along a glowing line (scope's trace) is the
+      // same colour as copper, but a thin line of it reads as light, not as a muddy patch.
+      const W = S.w, H = S.h, rad = Math.max(2, Math.round(H / 24)), sum = new Uint32Array((W + 1) * (H + 1));
+      for (let y = 0; y < H; y++) for (let x = 0, row = 0; x < W; x++) { row += copper[y * W + x]; sum[(y + 1) * (W + 1) + x + 1] = sum[y * (W + 1) + x + 1] + row; }
+      let muddy = 0;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        if (!copper[y * W + x]) continue;
+        const x0 = Math.max(0, x - rad), x1 = Math.min(W, x + rad + 1), y0 = Math.max(0, y - rad), y1 = Math.min(H, y + rad + 1);
+        const inBox = sum[y1 * (W + 1) + x1] - sum[y0 * (W + 1) + x1] - sum[y1 * (W + 1) + x0] + sum[y0 * (W + 1) + x0];
+        if (inBox * 2 >= (x1 - x0) * (y1 - y0)) muddy++;
+      }
+      const pct = (q) => { let acc = 0; for (let i = 0; i <= 1000; i++) { acc += hist[i]; if (acc >= q * n) return i / 1000; } return 1; };
+      const l5 = pct(0.05), l95 = pct(0.95);
+      return { clip: clip / n, muddy: muddy / n, l5, l95, contrast: (l95 + 0.05) / (l5 + 0.05) };
+    },
+
+    /**
+     * Runs `seconds` at `fps` from t0, sampling a grid of points every frame, for the flash check (lib/flash.js) and
+     * the pace: the mean absolute difference (0-255) between frames one second apart, over the whole frame and its
+     * fastest twelfth-by-quarter region.
+     */
+    flashRun(t0, seconds, fps) {
+      const [gw, gh] = MMFlash.gridSize(S.w, S.h), frames = [], greys = [];
+      for (let i = 1; i <= Math.round(seconds * fps); i++) {
+        this.frame(t0 + i / fps, 1 / fps);
+        const px = this.pixels(), L = new Float32Array(gw * gh), red = new Float32Array(gw * gh), sat = new Uint8Array(gw * gh), grey = new Float32Array(gw * gh);
+        const cnt = new Float32Array(gw * gh), acc = new Float32Array(gw * gh * 3);
+        for (let y = 0; y < S.h; y++) for (let x = 0; x < S.w; x++) {
+          const k = (y * S.w + x) * 4, c = Math.min(gh - 1, Math.floor((y * gh) / S.h)) * gw + Math.min(gw - 1, Math.floor((x * gw) / S.w));
+          acc[c * 3] += px[k]; acc[c * 3 + 1] += px[k + 1]; acc[c * 3 + 2] += px[k + 2]; cnt[c]++;
+        }
+        for (let c = 0; c < gw * gh; c++) {
+          const r = acc[c * 3] / cnt[c], g = acc[c * 3 + 1] / cnt[c], b = acc[c * 3 + 2] / cnt[c];
+          [L[c], red[c], sat[c]] = MMFlash.sample(Math.round(r), Math.round(g), Math.round(b));
+          grey[c] = (r + g + b) / 3;
+        }
+        frames.push({ L, red, sat });
+        greys.push(grey);
+      }
+      const out = MMFlash.analyse(frames, fps, gw, gh);
+      // Pace: frames one second apart.
+      const fw = Math.max(1, Math.round(gw / 12)), fh = Math.max(1, Math.round(gh / 4));
+      let sum = 0, pairs = 0, fieldMax = 0;
+      for (let i = fps; i < greys.length; i += Math.max(1, Math.round(fps / 4))) {
+        const a = greys[i - fps], b = greys[i];
+        let d = 0;
+        for (let c = 0; c < a.length; c++) d += Math.abs(a[c] - b[c]);
+        sum += d / a.length; pairs++;
+        for (let y0 = 0; y0 + fh <= gh; y0 += fh) for (let x0 = 0; x0 + fw <= gw; x0 += fw) {
+          let e = 0;
+          for (let y = 0; y < fh; y++) for (let x = 0; x < fw; x++) { const c = (y0 + y) * gw + x0 + x; e += Math.abs(a[c] - b[c]); }
+          fieldMax = Math.max(fieldMax, e / (fw * fh));
+        }
+      }
+      out.pace = pairs ? sum / pairs : 0;
+      out.paceFieldMax = fieldMax;
+      return out;
+    },
+
+    /** Steps from time t0 for `seconds` at `fps` frames a second (exact dt), returning nothing. */
+    run(t0, seconds, fps) {
+      const n = Math.round(seconds * fps);
+      for (let i = 1; i <= n; i++) this.frame(t0 + i / fps, 1 / fps);
+    },
+
+    /** Runs on from the last frame drawn. */
+    runOn(seconds, fps) { this.run(S.t, seconds, fps); },
+
+    /** The current frame's pixels (RGBA, bottom row first). */
+    pixels() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, S.targets[S.cur].fb);
+      const px = new Uint8Array(S.w * S.h * 4);
+      gl.readPixels(0, 0, S.w, S.h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    },
+
+    /** Mean relative luminance (WCAG, linear) of each cell of a gx by gy grid, plus the frame's min, max and mean (0-255). */
+    grid(gx, gy) {
+      const px = this.pixels();
+      const lin = (c) => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+      const L = new Float32Array(gx * gy), cnt = new Float32Array(gx * gy);
+      let min = 255, max = 0, sum = 0;
+      for (let y = 0; y < S.h; y++) for (let x = 0; x < S.w; x++) {
+        const i = (y * S.w + x) * 4;
+        const v = (px[i] + px[i + 1] + px[i + 2]) / 3;
+        min = Math.min(min, v); max = Math.max(max, v); sum += v;
+        const c = Math.min(gy - 1, Math.floor((y * gy) / S.h)) * gx + Math.min(gx - 1, Math.floor((x * gx) / S.w));
+        L[c] += 0.2126 * lin(px[i]) + 0.7152 * lin(px[i + 1]) + 0.0722 * lin(px[i + 2]);
+        cnt[c]++;
+      }
+      return { L: Array.from(L, (v, i) => v / cnt[i]), min, max, mean: sum / (S.w * S.h) };
+    },
+
+    /** Small grey copy of the frame (gw by gh, 0-255) for comparing frames. */
+    thumb(gw = 160, gh = 45) {
+      gw = Math.min(gw, S.w); gh = Math.min(gh, S.h);
+      const px = this.pixels();
+      const out = new Float32Array(gw * gh), cnt = new Float32Array(gw * gh);
+      for (let y = 0; y < S.h; y++) for (let x = 0; x < S.w; x++) {
+        const i = (y * S.w + x) * 4;
+        const c = Math.min(gh - 1, Math.floor((y * gh) / S.h)) * gw + Math.min(gw - 1, Math.floor((x * gw) / S.w));
+        out[c] += (px[i] + px[i + 1] + px[i + 2]) / 3; cnt[c]++;
+      }
+      return Array.from(out, (v, i) => v / cnt[i]);
+    },
+
+    /** Small colour copy of the frame (gw by gh, RGB 0-255), for telling which parts follow the palette. */
+    thumbRGB(gw = 80, gh = 23) {
+      gw = Math.min(gw, S.w); gh = Math.min(gh, S.h);
+      const px = this.pixels();
+      const out = new Float32Array(gw * gh * 3), cnt = new Float32Array(gw * gh);
+      for (let y = 0; y < S.h; y++) for (let x = 0; x < S.w; x++) {
+        const i = (y * S.w + x) * 4;
+        const c = Math.min(gh - 1, Math.floor((y * gh) / S.h)) * gw + Math.min(gw - 1, Math.floor((x * gw) / S.w));
+        out[c * 3] += px[i]; out[c * 3 + 1] += px[i + 1]; out[c * 3 + 2] += px[i + 2]; cnt[c]++;
+      }
+      return Array.from(out, (v, i) => v / cnt[Math.floor(i / 3)]);
+    },
+
+    /** The GL renderer's name: SwiftShader means software, so timings are only a guide. */
+    renderer() {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+    },
+
+    /** The frame as a PNG data URL. */
+    png() {
+      const px = this.pixels();
+      const c2 = document.createElement("canvas");
+      c2.width = S.w; c2.height = S.h;
+      const g = c2.getContext("2d");
+      const img = g.createImageData(S.w, S.h);
+      for (let y = 0; y < S.h; y++) img.data.set(px.subarray((S.h - 1 - y) * S.w * 4, (S.h - y) * S.w * 4), y * S.w * 4);
+      g.putImageData(img, 0, 0);
+      return c2.toDataURL("image/png");
+    },
+
+    /** Milliseconds for each of n frames, sorted, waiting for the GPU each time. */
+    times(n = 8) {
+      const ms = [];
+      for (let i = 0; i < n; i++) {
+        const t0 = performance.now();
+        this.frame(S.t + 1 / 60, 1 / 60);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); // waits for the frame
+        ms.push(performance.now() - t0);
+      }
+      return ms.sort((a, b) => a - b);
+    },
+
+    /** Median milliseconds per frame over n frames. */
+    time(n = 8) { const ms = this.times(n); return ms[Math.floor(n / 2)]; },
+
+    /** The GPU's milliseconds for one frame: the last frame's passes drawn again `reps` times (or more) in a row with its
+     *  uniforms, then one wait, the median of `runs` such runs. times() also counts each frame's JavaScript (the music,
+     *  a brain) and its wait, which on a fast GPU are most of a frame at the sizes the checks draw, so a cheap scene
+     *  came out costing as much at half the pixels as at full (2026-10-25, an M5 Max). Timer queries
+     *  (EXT_disjoint_timer_query_webgl2) read 35 to 51 ms for a 7 ms frame there, so they aren't used. Each draw goes to
+     *  a target other than the last's: an Apple GPU skips shading an opaque draw that a later one in the same pass
+     *  covers, so twenty draws to one target cost one. */
+    gpuTime(reps = 20, runs = 5) {
+      const outs = [S.targets[S.cur], target(S.w, S.h)];
+      const wait = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+      // The uniforms are set once (a program keeps them), as their upload is the browser's cost, not the GPU's: Scope's
+      // 12.8 KB took 0.6 ms a draw through ANGLE.
+      drawCoarse();
+      bind(S, S.targets[1 - S.cur]);
+      const coarse = S.coarseProg && S.coarseTarget;
+      const draw = (i) => {
+        if (coarse) {
+          gl.useProgram(S.coarseProg.prog);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, S.coarseTarget.fb);
+          gl.viewport(0, 0, S.coarseTarget.w, S.coarseTarget.h);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.useProgram(S.prog);
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, outs[i & 1].fb);
+        gl.viewport(0, 0, S.w, S.h);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      };
+      draw(1); wait();
+      // A cheap scene is drawn more times a run, so each run is at least about 25 ms of the GPU's work and the timer's
+      // grain and the page's own pauses don't decide it (Warp, 0.2 ms a frame, read 19% and 37% for E12 otherwise).
+      let t0 = performance.now();
+      for (let i = 0; i < reps; i++) draw(i);
+      wait();
+      reps = Math.min(2000, Math.max(reps, Math.ceil((25 * reps) / Math.max(performance.now() - t0, 1e-3))));
+      const ms = [];
+      for (let r = 0; r < runs; r++) {
+        t0 = performance.now();
+        for (let i = 0; i < reps; i++) draw(i);
+        wait();
+        ms.push((performance.now() - t0) / reps);
+      }
+      gl.deleteTexture(outs[1].tex); gl.deleteFramebuffer(outs[1].fb);
+      return ms.sort((a, b) => a - b)[Math.floor(runs / 2)];
+    },
+
+    /** Copies the current frame to the visible canvas. */
+    show() {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, S.targets[S.cur].fb);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      gl.blitFramebuffer(0, 0, S.w, S.h, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    },
+  };
+
+  // Live mode (mm-scene preview): the scene at the window's width with its controls, a theme menu and demo music;
+  // reloads when scene.js changes.
+  if (new URLSearchParams(location.search).has("live")) {
+    document.title = "mm-scene preview";
+    document.body.style.cssText = "margin:0;background:#05080f;color:#c9d6ea;font:13px -apple-system,system-ui,sans-serif";
+    canvas.style.cssText = "display:block;width:100%";
+    const panel = document.createElement("div");
+    panel.style.cssText = "display:flex;flex-wrap:wrap;gap:10px 24px;padding:14px 16px";
+    document.body.appendChild(panel);
+    const errBox = document.createElement("pre");
+    errBox.style.cssText = "color:#ff9b7a;padding:0 16px;white-space:pre-wrap";
+    document.body.appendChild(errBox);
+    let version = null;
+    setInterval(async () => { try { const v = await (await fetch("/version")).text(); if (version && v !== version) location.reload(); version = v; } catch {} }, 1000);
+    // The scene as the preview server's sandbox read it (scene.js itself only for a brain).
+    fetch("/scene.def.json").then((r) => r.json()).then((got) => (got.error ? { ok: false, error: got.error } : MM.load({ def: got.def, url: "/scene.js", api: got.api ?? null }))).then((info) => {
+      if (!info.ok) { errBox.textContent = info.error; return; }
+      const def = S.def;
+      const state = { theme: info.defaultTheme, audio: def.music ? "demo" : "silence", params: {}, speed: 1 };
+      const field = (label, el) => { const l = document.createElement("label"); l.style.cssText = "display:flex;flex-direction:column;gap:4px;min-width:150px"; l.textContent = label; l.appendChild(el); panel.appendChild(l); return el; };
+      const select = (label, opts, value, on) => { const s = document.createElement("select"); for (const [n, v] of opts) { const o = document.createElement("option"); o.textContent = n; o.value = v; o.selected = String(v) === String(value); s.appendChild(o); } s.onchange = () => on(s.value); return field(label, s); };
+      const restart = () => { const w = Math.min(1920, Math.round(innerWidth * devicePixelRatio)); MM.reset({ w, h: Math.round((w * 9) / 32), theme: state.theme, params: state.params, audio: state.audio }); canvas.width = S.w; canvas.height = S.h; };
+      if (info.themes.length) select("Theme", info.themes.map((t) => [t, t]), state.theme, (v) => { state.theme = v; state.params = {}; build(); restart(); });
+      select("Music", [["Silence", "silence"], ["Demo rhythm", "demo"], ["Test signal", "test"], ["Fast 180 bpm", "fast"]], state.audio, (v) => { state.audio = v; MM.listen(v); });
+      const speed = document.createElement("input"); speed.type = "range"; speed.min = 0; speed.max = 30; speed.step = 0.1; speed.value = 1; speed.oninput = () => { state.speed = +speed.value; };
+      field("Speed", speed);
+      const controls = [];
+      function build() {
+        controls.forEach((c) => c.parentElement.remove()); controls.length = 0;
+        for (const p of def.params ?? []) {
+          const v = S?.params?.[p.key] ?? p.default;
+          if (p.options) controls.push(select(p.label ?? p.key, p.options, v, (x) => { state.params[p.key] = +x; S.params[p.key] = +x; }));
+          else { const r = document.createElement("input"); r.type = "range"; r.min = p.min; r.max = p.max; r.step = p.step ?? 0.01; r.value = v; r.oninput = () => { state.params[p.key] = +r.value; S.params[p.key] = +r.value; }; controls.push(field(p.label ?? p.key, r)); }
+        }
+      }
+      restart(); build();
+      addEventListener("resize", restart);
+      let last = performance.now(), t = 0;
+      // The scene's own Speed (a pace slider) scales its clock on top of this one, as in the app.
+      const pace = (def.params ?? []).find((p) => p.pace === true && !p.options?.length && typeof p.min === "number" && p.min > 0);
+      const paceNow = () => (pace ? Math.min(Math.max(pace.max ?? 1, pace.min), Math.max(pace.min, Number(S?.params?.[pace.key] ?? pace.default) || pace.min)) : 1);
+      const tick = (now) => { const dt = Math.min(0.1, (now - last) / 1000) * state.speed * paceNow(); last = now; t += dt; MM.frame(t, dt); MM.show(); requestAnimationFrame(tick); };
+      requestAnimationFrame(tick);
+    }).catch((e) => { errBox.textContent = String(e); });
+  }
+})();
+</script>
