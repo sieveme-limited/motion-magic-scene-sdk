@@ -54,7 +54,7 @@
         "music",
         "performance"
       ],
-      "description": "ambient: Ambient. Calm and cheap, for all day behind your work (smoke, silk, ocean). The app may draw it at a fraction of the refresh and blend up to full rate.\nmusic: Music. Drawn from the music (scope, bars, karaoke bar). Never below 60 fps and drawn on every refresh, so its shader must be cheap; the app lowers its detail, never its frame rate.\nperformance: High performance. Looks first with a smooth frame rate (the koi pond). On an idle Mac it may use the GPU and CPU where they buy quality; the busy guard still pauses it when other apps need the Mac."
+      "description": "ambient: Ambient. Calm and cheap, for all day behind your work (smoke, silk, ocean). The app may draw it at a fraction of the refresh and blend up to full rate.\nmusic: Music. Drawn from the music (scope, bars, karaoke bar). Never below 60 fps and drawn on every refresh, so its shader must be cheap; the app lowers its detail, never its frame rate.\nperformance: High performance. Looks first with a smooth frame rate (the koi pond). The app lists it only while Performance mode is on, and runs it at the Performance power step or higher; the checks give it the widest cost budget."
     },
     "api": {
       "type": "integer",
@@ -62,7 +62,8 @@
       "maximum": 2
     },
     "minAppVersion": {
-      "type": "string"
+      "type": "string",
+      "description": "Optional. The app does not refuse a bundle on it today; the marketplace index carries it."
     },
     "entry": {
       "const": "scene.js"
@@ -150,17 +151,17 @@
         "agents": {
           "type": "string",
           "minLength": 8,
-          "description": "Runs a small JavaScript brain each frame (creatures that remember where they are), sandboxed with no network, files or clock. The value is your reason, in a short sentence."
+          "description": "Built-in scenes only today: the app refuses an added scene that asks for it. Runs a small JavaScript brain each frame (creatures that remember where they are), sandboxed with no network, files or clock. The value is your reason, in a short sentence."
         },
         "touch": {
           "type": "string",
           "minLength": 8,
-          "description": "Asked of the user. Feels clicks on the desktop picture (and Feed actions) through its brain. The value is your reason, in a short sentence."
+          "description": "Built-in scenes only today: the app refuses an added scene that asks for it. Asked of the user. Feels clicks on the desktop picture (and Feed actions) through its brain. The value is your reason, in a short sentence."
         },
         "location": {
           "type": "string",
           "minLength": 8,
-          "description": "Asked of the user. Uses your approximate location (about 1 km) to work out the weather and daylight. The scene never sees it; only the feeds below reach it. The value is your reason, in a short sentence."
+          "description": "Built-in scenes only today: the app refuses an added scene that asks for it. Asked of the user. Uses your approximate location (about 1 km) to work out the weather and daylight. The scene never sees it; only the feeds below reach it. The value is your reason, in a short sentence."
         },
         "full-rate": {
           "type": "string",
@@ -171,7 +172,7 @@
     },
     "feeds": {
       "type": "object",
-      "description": "param key -> feed",
+      "description": "Built-in scenes only today: the app refuses an added scene that asks for it. param key -> feed",
       "additionalProperties": {
         "enum": [
           "clock.day",

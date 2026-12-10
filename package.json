@@ -1,21 +1,21 @@
 {
   "name": "motionmagic-scene-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Make, check and pack scenes for Motion Magic Desktop with the Magic Scene™ SDK, with an MCP server for Claude Code.",
   "type": "module",
   "private": true,
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "license": "Apache-2.0",
   "repository": { "type": "git", "url": "https://github.com/sieveme-limited/motion-magic-scene-sdk" },
   "engines": { "node": ">=22" },
   "bin": {
     "mm-scene": "bin/mm-scene.mjs",
     "mm-scene-mcp": "mcp/server.mjs"
   },
-  "files": ["bin", "lib", "mcp", "schema", "docs", "starter", "vendor"],
+  "files": ["NOTICE", "LICENSES.md", "bin", "lib", "mcp", "starter", "vendor", "docs/getting-started.md", "docs/submitting.md", "docs/scene-api.md", "docs/dev-keys.md", "docs/trademarks.md", "docs/standard.md", "docs/api-2.md", "docs/bundle.md", "docs/built-in-only.md", "docs/platforms.md", "docs/stability.md", "schema/scene-manifest.schema.json", "schema/bench.schema.json"],
   "scripts": {
     "test": "node test/run.mjs",
+    "docs": "node lib/docs-gen.mjs",
     "bench-looks": "node test/bench-looks.mjs"
   },
-  "peerDependencies": { "playwright": ">=1.48" },
-  "peerDependenciesMeta": { "playwright": { "optional": true } }
+  "dependencies": { "playwright-core": "1.64.1" }
 }

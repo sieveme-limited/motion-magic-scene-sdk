@@ -1,19 +1,39 @@
-# npm test on every push and pull request, on macOS (the only platform Motion Magic runs on) with Node 22 and 24.
+# npm test on every push and pull request, with Node 22 and 24, drawing tests included. CI draws on Linux in software
+# GL (the pinned Chromium headless shell on SwiftShader), as an author's machine draws without --gpu. What only a Mac can
+# check (the Metal compile, the keychain, --gpu) is run on a Mac before each release. MM_SDK_REQUIRE_DRAW=1 fails the
+# run if any drawing test skipped.
 name: test
 on:
   push:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
+      fail-fast: false
       matrix:
         node: [22, 24]
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - run: node bin/mm-scene.mjs browser install --with-deps
       - run: npm test
+        env:
+          MM_SDK_REQUIRE_DRAW: "1"

@@ -3,6 +3,9 @@
 Motion Magic and Magic Scene are trademarks of sieveme limited. Magic Scene™ is the name of the platform scenes are <!-- brand-lint: allow -->
 made with (the Magic Scene™ SDK and API), never the word for a scene: what you make is a scene for Motion Magic.
 
+The SDK's Apache License 2.0 grants no rights in these marks. Implementing the scene format is welcome, under a name
+that follows this page.
+
 ## Third-party creators
 
 Allowed:

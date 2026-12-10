@@ -16,8 +16,19 @@ yourself, and the same tools check it. Both start the same way.
 
 ## What you need
 
+**Before you install anything:**
+
+- macOS 26 or later on Apple silicon, to see and bench a scene; making one works on any computer
+  ([Platforms](platforms.md)).
+- Motion Magic Desktop, not the Mac App Store edition.
+- A sieveme.com account, only for a dev key; submitting needs none.
+- A Claude plan that includes Claude Code, if you want Claude's help.
+
+Then the tools:
+
 - **A Mac with Apple silicon and macOS 26 or later, with Motion Magic Desktop** (https://motionmagicdesktop.com), to
-  see your scene on your own screen. The Mac App Store edition can't add your own scenes. You can make a scene on any
+  see your scene on your own screen and to bench it before you submit it (`mm-scene bench --full`). The free download
+  does both; the Mac App Store edition can't add your own scenes and has no bench. You can make a scene on any
   computer.
 - **Node.js 22 or later.** Check with `node --version`. If it's missing, install it with nvm, which puts Node in your
   home folder, so neither Node nor the SDK's tools need an administrator's password. In Terminal, run these one at a
@@ -45,18 +56,10 @@ yourself, and the same tools check it. Both start the same way.
 - **Git.** Check with `git --version`. On a Mac, running it the first time offers to install it.
 - **Claude Code**, if you'd like Claude's help (recommended). Install it from https://claude.com/claude-code, then
   check with `claude --version`.
-- **Chromium for Playwright**, which the SDK uses to draw your scene for checks and stills:
-
-  ```sh
-  npm i -g playwright@latest
-  ```
-
-  ```sh
-  npx playwright install chromium
-  ```
-
-  Check with `npx playwright --version`. Running `mm-scene check --quick` in a scene folder later also tells you if
-  Chromium is missing.
+- **A browser to draw with.** `mm-scene check`, `still` and `pack` draw your scene through Playwright, which `npm ci`
+  installs with the SDK below; nothing goes in globally. `mm-scene preview` doesn't need it: it opens in your own
+  browser. After that, `mm-scene browser` says which browser it will draw with, and if it finds none,
+  `mm-scene browser install` fetches the SDK's pinned Chromium. [Platforms](platforms.md) has what runs where.
 
 - The Metal conversion (glslang and spirv-cross) comes with the SDK; there's nothing to install.
 - **The Command Line Tools** (on a Mac, optional), so `mm-scene check` compiles that Metal as the app does. Check with
@@ -74,7 +77,7 @@ git clone https://github.com/sieveme-limited/motion-magic-scene-sdk
 ```
 
 ```sh
-cd motion-magic-scene-sdk && npm link
+cd motion-magic-scene-sdk && npm ci && npm link
 ```
 
 Check that it worked. This should print the list of `mm-scene` commands:
@@ -82,6 +85,19 @@ Check that it worked. This should print the list of `mm-scene` commands:
 ```sh
 mm-scene --help
 ```
+
+Then check what it will draw with, and fetch the pinned Chromium if it finds none:
+
+```sh
+mm-scene browser
+```
+
+```sh
+mm-scene browser install
+```
+
+`mm-scene doctor` lists everything the SDK looks for on this machine (Node, the browser, the Command Line Tools,
+Motion Magic Desktop) and how to fix what's missing.
 
 ## Start a scene
 
@@ -117,7 +133,7 @@ change it into yours. The two files that matter are `scene.json` (its name, who 
    claude
    ```
 
-2. Claude Code asks whether to use the `motionmagic-scene` MCP server from this folder. Say yes. That gives Claude the
+2. Claude Code asks whether to use the `mm-scene` MCP server from this folder. Say yes. That gives Claude the
    scene tools, and its eyes: it can render your scene and look at the pictures.
 3. Say what you'd like, in your own words. For example:
    - "Make this into a slow aurora over a dark sea."
@@ -149,7 +165,7 @@ scene's file to `dist/`, for example `dist/northern-lights-0.1.0.mmscene`. You t
 
 2. Open `scene.js` in your editor. The shader is the `frag` text, and the controls and themes are just above it. Save
    the file and the preview reloads.
-3. Check it as you go. Each problem comes with an id such as `E7`, and `mm-scene standard` explains every id:
+3. Check it as you go. Each problem comes with an id such as `E7`, and `mm-scene standard E7` explains it:
 
    ```sh
    mm-scene check --quick
@@ -225,7 +241,7 @@ scenes only.
   `mm-scene pack --unsigned` for now.
 
 - **Claude doesn't have the scene tools.** In the scene's folder, run `npm install` again, then restart `claude`.
-  `claude mcp list` should show `motionmagic-scene` as connected.
+  `claude mcp list` should show `mm-scene` as connected.
 - **`mm-scene: command not found`.** Run `npm link` again in the `motion-magic-scene-sdk` folder (also after you
   change Node with nvm: each Node has its own global tools).
 - **`nvm: command not found`.** Quit Terminal and open it again. If it's still missing, run `touch ~/.zshrc`, then the
@@ -233,8 +249,10 @@ scenes only.
 - **`npm link` fails with EACCES.** Your Node installs global tools into a folder that needs an administrator. Install
   Node with nvm as under "What you need" instead, or run `npm config set prefix ~/.npm-global` and add
   `~/.npm-global/bin` to your PATH. Don't use sudo.
-- **"the drawing checks need Playwright" or "Playwright's Chromium isn't installed".** Run the two Playwright
-  commands under "What you need".
+- **"the SDK's dependencies aren't installed. Run: npm ci".** Run `npm ci` in the `motion-magic-scene-sdk` folder
+  (also after you change Node with nvm, if you installed the SDK with `npm i -g .`).
+- **"no browser to draw with. Run: mm-scene browser install".** Run `mm-scene browser install`; `mm-scene browser`
+  then names the browser. `mm-scene doctor` shows anything else that's missing.
 - **"the SDK's Metal converter (vendor/metal-tools) is missing or damaged".** A file the SDK converts with is gone or
   changed. Run `git pull` in the `motion-magic-scene-sdk` folder, or clone it again.
 - **"Metal not compiled".** The check couldn't compile the Metal on this Mac (no Command Line Tools, or
@@ -244,7 +262,8 @@ scenes only.
   - Read its message first: it says what it saw.
   - The letter tells you which group of rules it's from: E for every scene, A for Ambient, M for Music and H for High
     performance.
-  - `mm-scene standard` lists them all.
+  - `mm-scene standard` lists them all, and `mm-scene standard E7` explains one: what it measures, its limits and
+    how to fix it.
   - With Claude Code, just say "fix it".
 - **The scene won't add to Motion Magic Desktop.** The app says why when it refuses a file. Turn on unsigned scenes
   (above), and check it's Motion Magic Desktop, not the Mac App Store edition.
@@ -257,3 +276,17 @@ When your scene is packed and you like it on your own screen, [submit it for rev
 
 **Publish it, free.** Publishing costs nothing, and every scene we accept is free for everyone, with your name on it.
 Your scene stays yours: you let us ship it, list it and share it. [Submitting](submitting.md) has the details.
+
+## Removing it
+
+- **The SDK:** run `npm unlink -g` in the `motion-magic-scene-sdk` folder, then delete the folder.
+- **The MCP server:** a scene folder's `.mcp.json` goes with the folder. If you added it to Claude Code yourself, run
+  `claude mcp remove mm-scene`.
+- **The cached browser:** `mm-scene browser` names the folder its pinned Chromium is in. Delete that `ms-playwright`
+  folder: `~/Library/Caches/ms-playwright` on a Mac, `~/.cache/ms-playwright` on Linux (or under `$XDG_CACHE_HOME`),
+  and `%LOCALAPPDATA%\ms-playwright` on Windows. Other tools that use Playwright share it.
+- **The trusted key:** in Motion Magic Desktop, Settings > Register > Developer Keys (Performance, in builds without the
+  Register page), then Remove… beside the key. When the key itself is done with, `mm-scene dev-key revoke` (see
+  [Dev keys](dev-keys.md)).
+- **An added scene:** Control-click its tile in Motion Magic Desktop's scene gallery and choose Remove “name”…; a scene the app
+  set aside has a Remove… button on the Added Scenes card.

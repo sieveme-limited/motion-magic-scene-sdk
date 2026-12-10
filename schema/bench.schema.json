@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motionmagic.sieveme.com/schema/bench-1.json",
+  "title": "Motion Magic full bench (bench.json, motionmagic.bench/1)",
+  "description": "Written by `mm-scene bench --full` (lib/baseline.mjs); `mm-scene pack --listing` is the authority (it also holds the bench to the scene's files, its age, its SDK and the type's limits).",
+  "type": "object",
+  "required": ["format", "sdk", "engine", "mac", "scene", "date", "cases"],
+  "properties": {
+    "format": { "const": "motionmagic.bench/1" },
+    "sdk": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "description": "The SDK version that ran the bench." },
+    "engine": { "const": "app", "description": "Timed in Motion Magic Desktop's own Metal (`motionMagic --bench`); a Chromium bench is refused." },
+    "app": { "type": ["string", "null"], "description": "The app's version." },
+    "mac": {
+      "type": "object",
+      "description": "The Mac it was timed on; nothing that identifies a person.",
+      "properties": {
+        "model": { "type": ["string", "null"] },
+        "chip": { "type": ["string", "null"] },
+        "gpu_cores": { "type": ["integer", "null"] },
+        "memory_gb": { "type": ["integer", "null"] },
+        "macos": { "type": ["string", "null"] }
+      }
+    },
+    "scene": {
+      "type": "object",
+      "required": ["id", "type", "filesSha256"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "enum": ["ambient", "music", "performance"] },
+        "filesSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "sha256 of the drawn files' \"<sha256> <path>\\n\" lines, sorted by path (scene.js, scene.def.json, metal/*)." }
+      }
+    },
+    "extreme_look": { "type": ["string", "null"] },
+    "date": { "type": "string", "format": "date-time" },
+    "cases": {
+      "type": "array",
+      "minItems": 24,
+      "description": "Every size (1920x1080, 3840x2160, 7680x4320, 3840x1080) × Detail (1, 0.5, 0.25) × look (defaults, extreme).",
+      "items": {
+        "type": "object",
+        "required": ["size", "detail", "look", "frames", "median_ms", "p95_ms", "yardstick_median_ms", "ratio"],
+        "properties": {
+          "size": { "enum": ["1920x1080", "3840x2160", "7680x4320", "3840x1080"] },
+          "detail": { "enum": ["1", "0.5", "0.25"] },
+          "look": { "enum": ["defaults", "extreme"] },
+          "frames": { "type": "integer", "minimum": 240 },
+          "median_ms": { "type": "number", "exclusiveMinimum": 0 },
+          "p95_ms": { "type": "number", "exclusiveMinimum": 0 },
+          "yardstick_median_ms": { "type": "number", "exclusiveMinimum": 0, "description": "The reference smoke at its defaults, same size and Detail, same run." },
+          "ratio": { "type": "number", "exclusiveMinimum": 0, "description": "median_ms ÷ yardstick_median_ms: what carries from one Mac to another." }
+        }
+      }
+    }
+  }
+}

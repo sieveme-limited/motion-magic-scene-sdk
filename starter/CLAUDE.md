@@ -1,7 +1,7 @@
 # Working on this scene
 
 This folder is a scene package for Motion Magic Desktop, made with the Magic Scene™ SDK: `scene.json` (the manifest) and `scene.js` (the scene). The
-`motionmagic-scene` MCP server in `.mcp.json` has the tools; read `scene_contract` before changing anything.
+`mm-scene` MCP server in `.mcp.json` has the tools; read `scene_contract` before changing anything.
 
 - The person you're helping may not be a programmer. Talk in plain words about what they'll see, not about shader
   code; show them stills as you go, and offer `scene_preview` so they can watch it live with its controls.

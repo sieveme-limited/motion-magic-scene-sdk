@@ -9,7 +9,14 @@ the scene marketplace once it opens, with your name on them.
 ## What review looks at
 
 1. **Every automatic check.** `mm-scene pack --listing` runs them all, so if it packs, this part has passed.
-2. **A look on a real Mac.** We watch it on a large, sharp display (8K included) and check:
+2. **Your full bench.** Every submission carries one: `mm-scene bench --full` times your scene in Motion Magic Desktop
+   at 1920x1080, 3840x2160, 7680x4320 and 3840x1080, at Detail 1, 0.5 and 0.25, at its defaults and at its most extreme
+   look, against the reference smoke in the same run. It writes `bench.json`, and `pack --listing` packs it. We time
+   your scene again on our own Mac and compare each case's ratio to the smoke with yours. If they agree (within 25% a
+   case, and 15% on the median of all cases), your scene gets its power score from it, the same 1 to 5 the built-in
+   scenes show. If they don't, the submission is held and we send you both numbers for each case, so you can bench
+   again and resubmit. Nothing is listed while it's held, or before we've timed it.
+3. **A look on a real Mac.** We watch it on a large, sharp display (8K included) and check:
    - that it keeps a steady frame rate;
    - that it holds up at full size;
    - that it fits the house look: slow and smooth, never distracting from your work, never flashing, with colors
@@ -17,7 +24,10 @@ the scene marketplace once it opens, with your name on them.
 
 ## Before you submit
 
-- [ ] It's your own work, or you have the rights to everything in it.
+- [ ] It's your own work, or you have the rights to everything in it. Anything ported from another site or person (a
+  Shadertoy shader, a snippet from a tutorial) is under a license that lets you and us ship it free in Motion Magic.
+  Many Shadertoy shaders are noncommercial share-alike by default, which doesn't. Name each source and its license in
+  `credits`. `--listing` warns (E14) when scene.js looks ported.
 - [ ] `scene.json` has your details:
   - `publisher.name` and `publisher.id`, but not your email: scene.json goes to everyone who gets the scene, so
     `--listing` refuses `publisher.email`. A public link goes in `publisher.url`, and the form below takes your contact
@@ -32,6 +42,16 @@ the scene marketplace once it opens, with your name on them.
     `credit`. `included` means built into the app, which is ours to decide, so `--listing` refuses it too.
 - [ ] You've watched it in Motion Magic Desktop for a few minutes and you're happy with it
   ([see it in Motion Magic Desktop](getting-started.md#see-it-in-motion-magic-desktop)).
+- [ ] Its full bench is in your scene's folder. On a Mac with
+  [Motion Magic Desktop](https://motionmagicdesktop.com/download) installed (the free download works; the Mac App Store
+  edition has no bench), run:
+
+  ```sh
+  mm-scene bench --full
+  ```
+
+  It takes a while (four sizes, three Details, two looks, with the smoke alongside), and writes `bench.json`. Run it
+  again whenever you change `scene.js`: pack refuses a bench of other files, and one older than 30 days.
 - [ ] `preview.png` looks good. Pack takes this still for you, and it's the picture people see first, so open it and
   have a look.
 - [ ] It packs with the listing rules. With Claude Code, say "pack it for submission" (or use the
@@ -102,13 +122,10 @@ it and contact you about it.
 Something wrong with `mm-scene`, the MCP server or these docs? Open an issue on the SDK's repo, as
 [CONTRIBUTING.md](../CONTRIBUTING.md) describes. Scenes come through the form above, never as pull requests.
 
-## Commercial use
+## Selling your scene
 
-The Magic Scene™ SDK is free for non-commercial use, under the
-[PolyForm Noncommercial License 1.0.0](../LICENSE). That includes personal projects, learning and experiments. The
-same goes for scenes made with it.
-
-To sell a scene, or to use the SDK or a scene commercially, ask us first at
-**https://sieveme.com/motion-magic/scenes/commercial**. Tell us what you have in mind, and we'll get back to you.
+A scene you make from the starter is your own, and the SDK puts no non-commercial rule on it: the starter is under
+0BSD. A scene listed in the Motion Magic catalog is listed under the contributor terms
+([above](#the-license-in-scenejson)). More in [the SDK's license](../README.md#license).
 
 Naming your scene: [trademarks.md](trademarks.md) says how to mention Motion Magic and the Magic Scene™ SDK.

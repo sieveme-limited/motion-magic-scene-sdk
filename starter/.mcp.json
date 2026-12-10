@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "motionmagic-scene": {
+    "mm-scene": {
       "command": "npx",
       "args": ["--no-install", "mm-scene-mcp"]
     }

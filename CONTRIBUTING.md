@@ -22,9 +22,9 @@ don't need a [dev key](docs/dev-keys.md) to submit.
 ## Pull requests
 
 We don't take pull requests yet, since there are no contributor terms. Open an issue instead, and we'll make the
-change. Every push to this repo runs `npm test` on macOS with Node 22 and 24.
+change. Every push and pull request to this repo runs `npm test` on Linux with Node 22 and 24, drawing tests included,
+in software GL. What only a Mac can check (the Metal compile, the keychain) is run on a Mac before each release.
 
 ## License
 
-The Magic Scene SDK is free for non-commercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE). For
-commercial use, ask first at https://sieveme.com/motion-magic/scenes/commercial.
+The Magic Scene SDK is under the Apache License 2.0, and its starter under 0BSD: [README.md](README.md#license).

@@ -11,7 +11,7 @@ Run `npm install` once, then start Claude Code here:
 claude
 ```
 
-Say yes when it asks to use the `motionmagic-scene` server, then describe what you'd like to see. Some examples: "make
+Say yes when it asks to use the `mm-scene` server, then describe what you'd like to see. Some examples: "make
 this into a slow aurora over a dark sea", "start the preview so I can watch it", "check it and fix anything that fails".
 When you're happy, say "pack it for submission".
 
@@ -28,3 +28,6 @@ npm run pack         # dist/<id>-<version>.mmscene, the file that adds it to Mot
 The Magic Scene™ SDK's `docs/getting-started.md` shows how to see your scene in Motion Magic Desktop, and
 `docs/submitting.md` how to send it to us for review (you upload the file yourself; no dev key needed), and
 `docs/dev-keys.md` how to sign your scenes with your own dev key. The full rules are in `docs/scene-api.md`.
+
+`scene.json`'s `license` is what your scene is offered under; a listing in the Motion Magic catalog needs the
+contributor terms (`LicenseRef-MotionMagic-Contributor-1.0`).

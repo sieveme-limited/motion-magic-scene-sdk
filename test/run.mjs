@@ -1,7 +1,8 @@
-// npm test: the SDK's own checks. SKIP_DRAW=1 skips the ones that need Chromium.
+// npm test: the SDK's own checks. SKIP_DRAW=1 skips the ones that need Chromium; MM_SDK_REQUIRE_DRAW=1 (the public
+// repo's CI) fails the run unless every one of them ran.
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, readdirSync, truncateSync, symlinkSync, cpSync, chmodSync, lstatSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
@@ -9,20 +10,25 @@ import { request } from "node:http";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import { checkManifest, brokenString, nesting, MAX_NESTING, readRegular } from "../lib/manifest.mjs";
-import { loadHost, loadApiHost, packageHeader, headerFor, apiHostPath, loadSceneFile, checkDefinition, usedCapabilities, brainCheckSeconds, flagErrors, FUNCTION_MARK } from "../lib/scene.mjs";
-import { makeBundle, verifyBundle, newKey, signBundle, signedMessage, unpackBundle, fileBytes, parseBundle, filesSha256, MAX_BYTES } from "../lib/bundle.mjs";
+import { loadHost, loadApiHost, packageHeader, headerFor, apiHostPath, loadSceneFile, checkDefinition, usedCapabilities, brainCheckSeconds, flagErrors, FUNCTION_MARK, provenanceSigns } from "../lib/scene.mjs";
+import { ALLOWED_PATH, makeBundle, verifyBundle, newKey, signBundle, signedMessage, unpackBundle, fileBytes, parseBundle, filesSha256, MAX_BYTES } from "../lib/bundle.mjs";
 import { freezeScene, canonical, checkFrozen, ENGINE } from "../lib/freeze.mjs";
 import { metalToolsProblem, metalTools, toMetal, fragHash, compileMetal } from "../lib/metal.mjs";
 import { vendoredProblem, VENDOR } from "../lib/metal-tools.mjs";
 import { runCheck, formatReport } from "../lib/check.mjs";
-import { packageContract } from "../lib/contract.mjs";
+import { packageContract, builtInContract } from "../lib/contract.mjs";
+import { DOCS } from "../lib/docs.mjs";
 import { servePreview } from "../lib/preview.mjs";
-import { STANDARD, LIMITS, idOf } from "../lib/standard.mjs";
-import { harmonyFit, randomPalettes, remixes } from "../lib/palette.mjs";
+import { STANDARD, LIMITS, idOf, explain, standardTable } from "../lib/standard.mjs";
+import { harmonyFit, randomPalettes, remixes, randomPaletteFixture, HARMONIES, RANDOM_RANGES, BRAND } from "../lib/palette.mjs";
 import { benchApp, judge, formatBench, fieldSize, extremeLooks, midFadeLooks, matchResults, MAX_LOOKS } from "../lib/bench.mjs";
-import { tagsFor, withoutComments, BUILT_IN_IDS, APP_BOUNDS } from "../lib/catalog.mjs";
-import { appRefusal, GRANTABLE, MAX_METAL } from "../lib/app.mjs";
+import { tagsFor, withoutComments, ungrantable, BUILT_IN_IDS, APP_BOUNDS, API_VERSION, CAPABILITIES, FEEDS, PACKAGE_GRANTS, MIN_APP_VERSION,
+  ID_RE, KEY_RE, HEX_RE, PALETTE_ROLES, LOOK_KEYS, RESERVED_KEYS, GRID_KEYS, ADAPTIVE_GAP_MS, notYet, notYetMarkdown, notYetLine, DEFINITION_NOT_YET } from "../lib/catalog.mjs";
+import { markerBodies, markerSpans, writeBetween, writeContract, sdkPages, NOT_YET_START, NOT_YET_END } from "../lib/docs-gen.mjs";
+import { manifestSchema } from "../lib/schemas.mjs";
+import { appRefusal, GRANTABLE, MAX_METAL, SCENE_LAYOUT } from "../lib/app.mjs";
 import {
   readCert, devKeyStatus, formatDevKeyStatus, devKeyLine, strayKeys, formatText, secondsOf, CUSTODY, CONTRIBUTING, PKCS8_PREFIX,
   privateKeyFromPkcs8, publicRawOf, signBundleV3, verifyV3, checkCA, fingerprint, shortFingerprint, KEY_TEXT, V3_REFUSALS, DEV_CAS,
@@ -35,7 +41,11 @@ import {
 } from "../lib/devkey-commands.mjs";
 import { startStandIn, STAND_IN_CA } from "./issuer-stand-in.mjs";
 import { BENCH_LOOKS, benchLooksText } from "./bench-looks.mjs";
-import { withHarness, drawChecks, referencePath } from "../lib/render.mjs";
+import { BENCH_FORMAT, FULL_SIZES, FULL_DETAILS, FULL_LOOKS, FULL_FRAMES, MAX_AGE_DAYS, DOWNLOAD_URL, benchFile, benchProblems, compareBench, drawnFilesSha256, judgeShape, compareVersions } from "../lib/baseline.mjs";
+import { withHarness, drawChecks, referencePath, RUNS } from "../lib/render.mjs";
+import { COMMANDS, parseArgs, helpText, EXIT_USAGE, EXIT_ENV } from "../lib/commands.mjs";
+import { ROWS as DOCTOR_ROWS } from "../lib/doctor.mjs";
+import { cacheDir } from "../lib/browser.mjs";
 import "../lib/audio-sim.js";
 import "../lib/flash.js";
 
@@ -43,13 +53,53 @@ const sdk = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(sdk, "bin", "mm-scene.mjs");
 const tmp = mkdtempSync(join(tmpdir(), "mm-scene-test-"));
 let n = 0, skipped = 0;
+/** The drawing block's tally: tests that ran there (passed or failed) and the ones that skipped. */
+let inDraw = false, drawRan = 0;
+const drawSkipped = [];
+const requireDraw = process.env.MM_SDK_REQUIRE_DRAW === "1";
 /** Thrown by a test that can't run here (outside the repo, no tools): counted apart from passes, never a failure. */
 class Skip extends Error {}
 const skip = (why) => { throw new Skip(why); };
 const OUTSIDE = "outside the Motion Magic repo";
+/** MM_SDK_SHARD=i/n: run only this shard's tests, so CI can run the suite as n processes at once. Every test()
+ * call is dealt to one shard: the SLOW ones round-robin first, so no shard gets them all, then the rest in order. Setup
+ * between tests runs in every shard. Unset runs every test, as before. MM_SDK_TIMES=1 adds each test's milliseconds. */
+const SHARD = (() => {
+  const v = process.env.MM_SDK_SHARD;
+  if (!v) return null;
+  const m = /^(\d+)\/(\d+)$/.exec(v);
+  if (!m || +m[1] < 1 || +m[1] > +m[2]) { console.log(`FAIL MM_SDK_SHARD=${v}: want i/n, 1 <= i <= n`); process.exit(1); }
+  return { i: +m[1] - 1, n: +m[2] };
+})();
+/** The slowest tests (ms measured on the host, 2026-12-09), dealt longest first to the least-loaded shard; the rest round-robin. */
+const SLOW = [
+  ["the app's beats are the same at any frame rate", 15800], ["a scene and its brain can't reach the machine", 10000],
+  ["check and pack refuse what the app refuses", 5300], ["the beat twin's grid is the same at any frame rate", 4400],
+  ["the MCP server takes its folder from the client's roots", 4000], ["a package's files are read only as files", 3900],
+  ["every vetted scene is ported", 2900], ["verify, sign and install refuse", 2700],
+  ["on a Mac, the Metal is compiled", 2100], ["check --strict, pack and a bundle's check", 2100],
+  ["brains: no clock, deterministic", 2000], ["frozen definitions: the same bytes", 1700],
+];
+const slowSlot = new Map();
+if (SHARD) {
+  const load = new Array(SHARD.n).fill(0);
+  for (const [s, ms] of SLOW) { const k = load.indexOf(Math.min(...load)); slowSlot.set(s, k); load[k] += ms; }
+}
+let seen = 0, mine = 0, otherSeen = 0, drawMine = 0;
+const inShard = (name) => {
+  seen++;
+  if (!SHARD) return true;
+  const slow = SLOW.find(([s]) => name.startsWith(s));
+  return (slow ? slowSlot.get(slow[0]) : otherSeen++ % SHARD.n) === SHARD.i;
+};
+const times = process.env.MM_SDK_TIMES === "1";
 const test = async (name, fn) => {
-  try { await fn(); n++; console.log(`ok   ${name}`); } catch (e) {
-    if (e instanceof Skip) { skipped++; console.log(`skip ${name} (${e.message})`); return; }
+  if (!inShard(name)) return;
+  mine++; if (inDraw) drawMine++;
+  const t0 = Date.now(), ms = () => (times ? ` (${Date.now() - t0} ms)` : "");
+  try { await fn(); n++; if (inDraw) drawRan++; console.log(`ok   ${name}${ms()}`); } catch (e) {
+    if (e instanceof Skip) { skipped++; if (inDraw) drawSkipped.push(name); console.log(`skip ${name} (${e.message})`); return; }
+    if (inDraw) drawRan++;
     console.log(`FAIL ${name}\n     ${e.message.split("\n").join("\n     ")}`); process.exitCode = 1;
   }
 };
@@ -86,7 +136,12 @@ await test("vendored copies match the app", () => {
   const web = join(sdk, "..", "web");
   if (!existsSync(web)) skip(OUTSIDE);
   assert.equal(readFileSync(join(sdk, "vendor", "host.js"), "utf8"), readFileSync(join(web, "host.js"), "utf8"), "run npm run vendor");
-  assert.equal(readFileSync(join(sdk, "vendor", "scene-contract.md"), "utf8"), packageContract(readFileSync(join(web, "scenes", "README.md"), "utf8")), "run npm run vendor");
+  const readme = readFileSync(join(web, "scenes", "README.md"), "utf8");
+  assert.equal(readFileSync(join(sdk, "vendor", "scene-contract.md"), "utf8"), packageContract(readme), "run npm run vendor");
+  const page = readFileSync(join(sdk, "docs", "built-in-only.md"), "utf8");
+  const m = /<!-- contract:built-in:start -->\n([\s\S]*?)<!-- contract:built-in:end -->/.exec(page);
+  assert.ok(m, "no contract:built-in:start/end block in docs/built-in-only.md");
+  assert.equal(m[1], builtInContract(readme), "docs/built-in-only.md: run npm run vendor");
   for (const f of readdirSync(web).filter((f) => /^scene-api-\d+\.js$/.test(f)))
     assert.equal(readFileSync(join(sdk, "vendor", f), "utf8"), readFileSync(join(web, f), "utf8"), `vendor/${f}: run npm run vendor`);
   // Third-party notices are copies of the app's (docs/legal/licenses/).
@@ -108,6 +163,98 @@ await test("the package maker's contract leaves the repo's passages out", () => 
   assert.ok(!vendored.includes("repo-only") && !vendored.includes("<!-- sdk:"));
 });
 
+await test("the built-in-only fence: out of the package maker's contract, into builtInContract", () => {
+  const repo = "A.\n<!-- built-in-only -->\n## Brains\nB <!-- repo-only -->r<!-- /repo-only --><!-- sdk: s -->.\n<!-- /built-in-only -->\nC.\n<!-- built-in-only -->\n## Clock\nD.\n<!-- /built-in-only -->\n";
+  assert.equal(packageContract(repo), "A.\nC.\n");
+  assert.equal(builtInContract(repo), "## Brains\nB s.\n\n## Clock\nD.\n");
+  for (const f of [packageContract, builtInContract]) {
+    assert.throws(() => f("a <!-- built-in-only --> b"), /never closed/);
+    assert.throws(() => f("a <!-- /built-in-only --> b"), /without/);
+    assert.throws(() => f("<!-- built-in-only --> <!-- built-in-only --> <!-- /built-in-only -->"), /never closed/);
+    assert.throws(() => f("<!-- built-in-only --> <!-- /built-in-only --> <!-- /built-in-only -->"), /without/);
+    assert.throws(() => f("<!-- built-in-only --> <!-- repo-only --> <!-- /built-in-only -->"), /never closed/);
+  }
+  // The vendor copy keeps the not-yet list (lib/docs-gen.mjs) between its plain markers, once each, and none of the moved sections.
+  const vendored = readFileSync(join(sdk, "vendor", "scene-contract.md"), "utf8");
+  for (const mark of ["<!-- not-yet:start -->", "<!-- not-yet:end -->"]) assert.equal(vendored.split(mark).length, 2, mark);
+  assert.match(vendored, /^## What an added scene can't do yet\n[\s\S]*<!-- not-yet:start -->\n\| What \|/m);
+  assert.ok(!vendored.includes("built-in-only -->"));
+  for (const h of ["Brains (agents)", "Coarse fields", "Images", "A param's own clock", "Live feeds"]) {
+    assert.doesNotMatch(vendored, new RegExp(`^#+ ${h.replace(/[()]/g, "\\$&")}`, "m"), h);
+    assert.match(readFileSync(join(sdk, "docs", "built-in-only.md"), "utf8"), new RegExp(`^#+ ${h.replace(/[()]/g, "\\$&")}`, "m"), h);
+  }
+  assert.match(readFileSync(join(sdk, "docs", "built-in-only.md"), "utf8"), /^# Built-in scenes only, today\n/);
+  // A "…, below" that names a section never names one moved to docs/built-in-only.md, and a heading it names is below.
+  const name = (h) => h.replace(/ \(.*\)$/, "");
+  const heads = [...vendored.matchAll(/^#+ (.*)$/gm)].map((h) => [name(h[1]), h.index]);
+  const moved = [...readFileSync(join(sdk, "docs", "built-in-only.md"), "utf8").matchAll(/^#+ (.*)$/gm)].map((h) => name(h[1]));
+  for (const b of vendored.matchAll(/(?:\(|: )([A-Z][\w' >-]*?), below\b/g)) {
+    const to = b[1].split(" > ")[0];
+    if (!moved.includes(to) && !heads.some(([h]) => h === to)) continue; // a bold item, not a section
+    assert.ok(heads.some(([h, at]) => h === to && at > b.index), `"${b[0]}" names no heading below it`);
+  }
+});
+
+/** GitHub's slug for a heading. */
+const slug = (h) => h.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
+
+await test("every link to a #fragment in the docs reaches a heading", () => {
+  const pages = [...readdirSync(join(sdk, "docs")).filter((f) => f.endsWith(".md")).map((f) => `docs/${f}`), "README.md", "vendor/scene-contract.md"];
+  const anchors = (f) => {
+    const text = readFileSync(join(sdk, f), "utf8").replace(/^```[\s\S]*?^```/gm, "");
+    return new Set([...text.matchAll(/^#+ (.*)$/gm)].map((h) => slug(h[1])));
+  };
+  const bad = [];
+  for (const f of pages) {
+    const text = readFileSync(join(sdk, f), "utf8");
+    for (const [, target, frag] of text.matchAll(/\]\(([^)#\s]*)#([^)\s]+)\)/g)) {
+      if (/^https?:/.test(target)) continue;
+      const to = target ? join(dirname(f), target) : f;
+      if (!existsSync(join(sdk, to))) continue; // the export's link check covers files
+      if (!anchors(to).has(frag)) bad.push(`${f}: ${target}#${frag}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+// The docs pages the export keeps in the repo (PRIVATE in the repo's export tool); none outside the repo.
+const exportTool = join(sdk, "..", "tools", "sdk-export.mjs");
+const repoOnlyDocs = existsSync(exportTool)
+  ? (await import(pathToFileURL(exportTool).href)).PRIVATE.filter((p) => p.startsWith("docs/") && p.endsWith(".md")).map((p) => p.slice(5))
+  : [];
+
+await test("each docs page is short enough to read whole", () => {
+  const BUDGET = { "getting-started.md": 18 << 10, "standard.md": 24 << 10, "built-in-only.md": 24 << 10 };
+  for (const f of repoOnlyDocs) BUDGET[f] = Infinity;
+  for (const f of readdirSync(join(sdk, "docs")).filter((f) => f.endsWith(".md"))) {
+    const size = statSync(join(sdk, "docs", f)).size;
+    assert.ok(size <= (BUDGET[f] ?? 16 << 10), `docs/${f} is ${size} bytes, over its budget`);
+  }
+  const contract = statSync(join(sdk, "vendor", "scene-contract.md")).size;
+  // 25 KB: the generated not-yet table stands where the short list was.
+  assert.ok(contract <= 25 << 10, `vendor/scene-contract.md is ${contract} bytes`);
+});
+
+await test("scene_contract outside the repo is under 50,000 characters", async () => {
+  const { contractText } = await import("../mcp/tools.mjs");
+  const out = contractText({ inRepo: false });
+  assert.ok(out.length < 50000, String(out.length));
+  assert.ok(out.includes("<!-- not-yet:start -->"));
+});
+
+await test("DOCS lists the pages in docs/, and the README's Docs list follows it", () => {
+  const files = readdirSync(join(sdk, "docs")).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)).sort();
+  const names = DOCS.map((d) => d.name);
+  assert.equal(new Set(names).size, names.length);
+  assert.deepEqual(files.filter((f) => !repoOnlyDocs.includes(`${f}.md`)), [...names].sort());
+  for (const d of DOCS) assert.ok(d.title && d.summary && ["maker", "agent"].includes(d.audience), d.name);
+  const readme = readFileSync(join(sdk, "README.md"), "utf8");
+  const list = readme.slice(readme.indexOf("\n## Docs\n"), readme.indexOf("\n## ", readme.indexOf("\n## Docs\n") + 5));
+  assert.deepEqual([...list.matchAll(/^- \[docs\/([\w-]+)\.md\]/gm)].map((m) => m[1]), names);
+  const resources = readme.slice(readme.indexOf("Resources: "), readme.indexOf("mmscene://dev-key/status", readme.indexOf("Resources: ")));
+  assert.deepEqual([...resources.matchAll(/`(?:mmscene:\/\/docs\/|…\/)([\w-]+)`/g)].map((m) => m[1]), DOCS.filter((d) => d.resource).map((d) => d.name));
+});
+
 /** A copy of the SDK outside the repo, as the public export has it (the README cut aside). */
 const outsideCopy = () => {
   const dir = mkdtempSync(join(tmp, "sdk-copy-"));
@@ -115,20 +262,57 @@ const outsideCopy = () => {
   return dir;
 };
 
-await test("without Playwright, a check says how to install it, with no stack", () => {
+/** mm-scene in an outside copy, with no global Playwright to fall back on (an empty npm prefix, no NODE_PATH). */
+const runCopy = (copy, args, extra = {}) => {
+  const { NODE_PATH, CHROME, MM_SCENE_BROWSER, ...env } = process.env;
+  const prefix = mkdtempSync(join(tmp, "empty-prefix-"));
+  return spawnSync(process.execPath, [join(copy, "bin", "mm-scene.mjs"), ...args], {
+    encoding: "utf8", env: { ...env, npm_config_prefix: prefix, MM_SCENE_NO_METAL_COMPILE: "1", ...extra }, timeout: 120_000,
+  });
+};
+
+await test("without its dependencies (no npm ci), a check exits 3 saying to run npm ci, with no stack", () => {
   const copy = outsideCopy();
-  const found = spawnSync(process.execPath, ["--input-type=module", "-e", 'await import("playwright")'], { cwd: join(copy, "lib"), stdio: "ignore" });
-  if (found.status === 0) skip("Playwright is installed beside the SDK");
   const scene = join(copy, "my-scene");
   cpSync(join(sdk, "starter"), scene, { recursive: true });
-  const prefix = mkdtempSync(join(tmp, "empty-prefix-"));
-  const { NODE_PATH, ...env } = process.env;
-  const r = spawnSync(process.execPath, [join(copy, "bin", "mm-scene.mjs"), "check", "--quick", scene], {
-    encoding: "utf8", env: { ...env, npm_config_prefix: prefix, MM_SCENE_NO_METAL_COMPILE: "1" }, timeout: 120_000,
-  });
-  assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stderr, /the drawing checks need Playwright: npm i -g playwright@latest && npx playwright install chromium/);
+  const r = runCopy(copy, ["check", "--quick", scene]);
+  assert.equal(r.status, EXIT_ENV, r.stdout + r.stderr);
+  assert.match(r.stderr, /^mm-scene: the SDK's dependencies aren't installed\. Run: npm ci {2}\(in .+\)$/m);
   assert.doesNotMatch(r.stderr, /^\s+at /m, "no stack");
+});
+
+await test("with no browser, a check exits 3 with one line naming mm-scene browser install", () => {
+  if (!existsSync(join(sdk, "node_modules", "playwright-core"))) skip("npm ci hasn't run in sdk/");
+  const copy = outsideCopy();
+  symlinkSync(join(sdk, "node_modules"), join(copy, "node_modules"));
+  const scene = join(copy, "my-scene");
+  cpSync(join(sdk, "starter"), scene, { recursive: true });
+  const r = runCopy(copy, ["check", "--quick", scene], { PLAYWRIGHT_BROWSERS_PATH: mkdtempSync(join(tmp, "no-browsers-")), MM_SCENE_BROWSER: "chromium" });
+  assert.equal(r.status, EXIT_ENV, r.stdout + r.stderr);
+  assert.deepEqual(r.stderr.trim().split("\n"), ["mm-scene: no browser to draw with. Run: mm-scene browser install"]);
+});
+
+await test("EXIT_ENV is 3, apart from the usage code", () => {
+  assert.equal(EXIT_ENV, 3);
+  assert.notEqual(EXIT_ENV, EXIT_USAGE);
+});
+
+await test("the SDK finds Playwright only in its own node_modules, never npm root -g", () => {
+  for (const f of readdirSync(join(sdk, "lib")).filter((f) => f.endsWith(".mjs"))) {
+    const src = readFileSync(join(sdk, "lib", f), "utf8");
+    assert.ok(!src.includes("npm root -g") && !/import\(\s*["']playwright["']\s*\)/.test(src), `${f} looks for a global Playwright`);
+  }
+});
+
+await test("mm-scene doctor --json parses, has every row, and names no path under the home folder", () => {
+  const r = spawnSync(process.execPath, [cli, "doctor", "--json"], { encoding: "utf8", timeout: 120_000 });
+  assert.ok([0, EXIT_ENV].includes(r.status), r.stdout + r.stderr);
+  const d = JSON.parse(r.stdout);
+  assert.deepEqual(d.rows.map((x) => x.name), DOCTOR_ROWS);
+  assert.equal(d.sdk.version, JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")).version);
+  assert.ok(!r.stdout.includes(homedir()), "no home path");
+  const text = spawnSync(process.execPath, [cli, "doctor"], { encoding: "utf8", timeout: 120_000 });
+  assert.ok(!text.stdout.includes(homedir()), "no home path in the text form");
 });
 
 await test("bench --builtin outside the repo says so, not ENOENT", () => {
@@ -144,7 +328,7 @@ await test("the starter freezes to the bytes it did on Node 22.23.3 and 24.21.0"
   assert.equal(f.error, undefined);
   // Re-pin after a deliberate change to starter/scene.js, measured on Node 22 and 24 both; a change without one means
   // this Node freezes scene.js differently, so bundles it packs won't verify under the others.
-  assert.equal(createHash("sha256").update(f.json).digest("hex"), "21fe279af7d31a2d0f3d4c61cf76a3c144eeeff6ab496ba0602a15ee4f1ff9e5",
+  assert.equal(createHash("sha256").update(f.json).digest("hex"), "7ed1c82b2c6ac20938ba0f5d5651f7dad3f46bcd7e78e060f87a1989dca15fe8",
     `Node ${process.version} freezes the starter differently (or starter/scene.js changed: re-pin on Node 22 and 24)`);
 });
 
@@ -156,7 +340,7 @@ await test("what the SDK prints and publishes is in US spelling", () => {
   const readme = readFileSync(join(sdk, "README.md"), "utf8");
   const docs = mkdtempSync(join(tmp, "docs-"));
   writeFileSync(join(docs, "README.md"), readme.slice(0, readme.indexOf("\n## In the Motion Magic repo\n") + 1));
-  const md = [join(docs, "README.md"), ...["docs/getting-started.md", "docs/submitting.md", "docs/scene-api.md", "vendor/scene-contract.md", "starter/README.md", "starter/CLAUDE.md"].map((f) => join(sdk, f))];
+  const md = [join(docs, "README.md"), ...["docs/getting-started.md", "docs/submitting.md", "docs/scene-api.md", "docs/standard.md", "docs/api-2.md", "docs/bundle.md", "docs/built-in-only.md", "docs/platforms.md", "vendor/scene-contract.md", "starter/README.md", "starter/CLAUDE.md"].map((f) => join(sdk, f))];
   for (const args of [["--text", ...md], ["--sdk"]]) {
     const r = spawnSync("python3", [tool, ...args], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -167,7 +351,7 @@ await test("mm-scene's help and the MCP server's instructions name Magic Scene�
   // MAGIC SCENE is sieveme's trademark: before SDK, API, format or Certified, never the word for a scene.
   const noun = /\bMagic Scenes\b|\bMagic Scene['’]s\b|(?<!SDK |API )\bMagic Scene\b(?![™®]?\s+(?:SDK|API|format|Certified|review|Store)\b)|\bmagic scenes?\b|®/;
   const help = execFileSync(process.execPath, [join(sdk, "bin", "mm-scene.mjs"), "help"], { encoding: "utf8" });
-  const server = readFileSync(join(sdk, "mcp", "server.mjs"), "utf8");
+  const server = readFileSync(join(sdk, "mcp", "tools.mjs"), "utf8");
   const said = server.slice(server.indexOf("function instructions()"), server.indexOf("\n}\n", server.indexOf("function instructions()")));
   for (const [what, text] of [["mm-scene help", help], ["the MCP server's instructions", said]]) {
     assert.ok(text.includes("Magic Scene™"), `${what} names the Magic Scene™ API`);
@@ -327,6 +511,143 @@ await test("manifest rules", () => {
   has(checkManifest(manifest({ summary: "Half an emoji: \ud83c" })).errors, /summary holds a broken character/);
 });
 
+await test("what an added scene can't use is marked everywhere, from one packages flag", async () => {
+  // GRANTABLE (held to the Swift by the drift test) is the packages: true capabilities.
+  assert.deepEqual([...GRANTABLE].sort(), [...PACKAGE_GRANTS].sort());
+  assert.deepEqual(Object.keys(CAPABILITIES).filter((c) => CAPABILITIES[c].packages === false).sort(), ["agents", "location", "touch"]);
+  assert.ok(Object.values(FEEDS).every((f) => f.packages === false), "no feed reaches an added scene yet");
+  // (h) ungrantable: the declared capabilities and feed names the app refuses; safe on fields that aren't objects.
+  assert.deepEqual(ungrantable(manifest({ capabilities: { location: "Follows the weather where you are.", feedback: "Trails behind it." }, feeds: { a: "weather.rain", b: "clock.day", c: "weather.rain" } })),
+    { capabilities: ["location"], feeds: ["clock.day", "weather.rain"] });
+  for (const odd of [null, 3, [], { capabilities: [], feeds: "x" }, { capabilities: null, feeds: [1] }]) assert.deepEqual(ungrantable(odd), { capabilities: [], feeds: [] });
+  // A plain check warns; pack (forPack, --strict) and a listing refuse in their own words; a built-in says nothing.
+  const brainy = manifest({ type: "performance", capabilities: { agents: "Its fish remember where they swim." } });
+  assert.deepEqual(checkManifest(brainy).errors, []);
+  has(checkManifest(brainy).warnings, /^E1 scene\.json: capabilities\.agents: built-in scenes only today; the app refuses an added scene that asks for it, and pack and check --strict refuse it$/);
+  assert.ok(!checkManifest(brainy, { forPack: true }).warnings.some((w) => /built-in scenes only/.test(w)));
+  has(checkManifest(manifest({ feeds: { a: "clock.day" } })).warnings, /^E1 scene\.json: feeds \(clock\.day\): built-in scenes only today/);
+  const builtIn = checkManifest({ ...brainy, id: "koi-pond", builtIn: true, feeds: { a: "clock.day" } }, { builtIn: true });
+  assert.ok(!builtIn.warnings.some((w) => /built-in scenes only/.test(w)), builtIn.warnings.join("\n"));
+  // minAppVersion: an info line saying what it does today.
+  assert.deepEqual(checkManifest(manifest({ minAppVersion: "1.0.0" })).info, [`E1 scene.json: minAppVersion: ${MIN_APP_VERSION}`]);
+  assert.deepEqual(checkManifest(manifest()).info, []);
+
+  // (c) A starter with capabilities.agents passes a plain check with the warning and fails --strict.
+  const dir = join(tmp, "t-agents");
+  cpSync(join(sdk, "starter"), dir, { recursive: true });
+  const m = JSON.parse(readFileSync(join(dir, "scene.json"), "utf8"));
+  m.capabilities = { ...m.capabilities, agents: "Its creatures remember where they are." };
+  writeFileSync(join(dir, "scene.json"), JSON.stringify(m, null, 2));
+  const plain = await runCheck(dir, { draw: false });
+  assert.equal(plain.ok, true, plain.errors.join("\n"));
+  has(plain.warnings, /^E1 scene\.json: capabilities\.agents: built-in scenes only/);
+  assert.equal((await runCheck(dir, { draw: false, strict: true })).ok, false);
+
+  // (g) The Rights table's Package column follows the flag.
+  const doc = readFileSync(join(sdk, "docs", "scene-api.md"), "utf8");
+  const rights = doc.slice(doc.indexOf("## Rights (capabilities)"), doc.indexOf("### What an added scene can't do yet"));
+  const rows = [...rights.matchAll(/^\| (?:★ )?`([^`]+)` \|.*\| ([^|]+) \|$/gm)].map((r) => [r[1], r[2].trim()]);
+  assert.deepEqual(rows.map((r) => r[0]).sort(), Object.keys(CAPABILITIES).sort(), "a row for every capability");
+  for (const [c, mark] of rows) assert.equal(mark, CAPABILITIES[c].packages ? "✓" : "built-in only", c);
+});
+
+await test("the committed manifest schema is its generator's, and the starter validates against it", () => {
+  // (a) Held to lib/schemas.mjs.
+  const committed = JSON.parse(readFileSync(join(sdk, "schema", "scene-manifest.schema.json"), "utf8"));
+  assert.equal(JSON.stringify(manifestSchema()), JSON.stringify(committed), "regenerate it: node sdk/test/vendor.mjs");
+  // (b) A small validator of just the keywords the schema uses; any other keyword is an error here, so a new one is
+  // taught to it (and to the MCP server's validator) on purpose.
+  const KEYWORDS = new Set(["$schema", "$id", "title", "description", "type", "required", "additionalProperties", "properties", "const",
+    "enum", "pattern", "minLength", "maxLength", "minimum", "maximum", "minItems", "items"]);
+  const known = (sch, at) => {
+    for (const k of Object.keys(sch)) if (!KEYWORDS.has(k)) throw new Error(`${at}: keyword ${k} isn't one the test validator knows`);
+    for (const v of Object.values(sch.properties ?? {})) known(v, `${at}.properties`);
+    if (sch.items) known(sch.items, `${at}.items`);
+    if (sch.additionalProperties && typeof sch.additionalProperties === "object") known(sch.additionalProperties, `${at}.additionalProperties`);
+  };
+  const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : Number.isInteger(v) ? "integer" : typeof v);
+  const validate = (sch, v, at = "$") => {
+    const out = [];
+    if (sch.type && !(kind(v) === sch.type || (sch.type === "number" && kind(v) === "integer"))) return [`${at}: not ${sch.type}`];
+    if ("const" in sch && v !== sch.const) out.push(`${at}: not ${JSON.stringify(sch.const)}`);
+    if (sch.enum && !sch.enum.includes(v)) out.push(`${at}: not one of the enum`);
+    if (typeof v === "string") {
+      if (sch.pattern && !new RegExp(sch.pattern, "u").test(v)) out.push(`${at}: doesn't match ${sch.pattern}`);
+      if (sch.minLength !== undefined && [...v].length < sch.minLength) out.push(`${at}: too short`);
+      if (sch.maxLength !== undefined && [...v].length > sch.maxLength) out.push(`${at}: too long`);
+    }
+    if (typeof v === "number") {
+      if (sch.minimum !== undefined && v < sch.minimum) out.push(`${at}: below ${sch.minimum}`);
+      if (sch.maximum !== undefined && v > sch.maximum) out.push(`${at}: above ${sch.maximum}`);
+    }
+    if (Array.isArray(v)) {
+      if (sch.minItems !== undefined && v.length < sch.minItems) out.push(`${at}: fewer than ${sch.minItems}`);
+      if (sch.items) v.forEach((x, i) => out.push(...validate(sch.items, x, `${at}[${i}]`)));
+    }
+    if (kind(v) === "object") {
+      for (const r of sch.required ?? []) if (!(r in v)) out.push(`${at}: ${r} is required`);
+      for (const [k, x] of Object.entries(v)) {
+        if (sch.properties && Object.hasOwn(sch.properties, k)) out.push(...validate(sch.properties[k], x, `${at}.${k}`));
+        else if (sch.additionalProperties === false) out.push(`${at}: ${k} isn't allowed`);
+        else if (sch.additionalProperties && typeof sch.additionalProperties === "object") out.push(...validate(sch.additionalProperties, x, `${at}.${k}`));
+      }
+    }
+    return out;
+  };
+  known(committed, "$");
+  assert.throws(() => known({ ...committed, $comment: "x" }, "$"), /keyword \$comment/);
+  assert.deepEqual(validate(committed, starterManifest()), []);
+  has(validate(committed, { ...starterManifest(), capabilities: { bogus: "A reason long enough." } }), /\$\.capabilities: bogus isn't allowed/);
+  // The built-in-only capabilities and feeds say so first, where an editor shows it.
+  for (const c of ["agents", "touch", "location"]) assert.match(committed.properties.capabilities.properties[c].description, /^Built-in scenes only today/);
+  assert.match(committed.properties.feeds.description, /^Built-in scenes only today/);
+  assert.equal(committed.properties.minAppVersion.description, MIN_APP_VERSION);
+});
+
+await test("check answers: a non-object scene.json fails E1, --only takes lower case", async () => {
+  // (d) scene.json holding [] or 3: ok false, and E1 shows the failure.
+  for (const [name, body] of [["arr", "[]"], ["num", "3"], ["nul", "null"]]) {
+    const dir = join(tmp, `not-object-${name}`);
+    cpSync(join(sdk, "starter"), dir, { recursive: true });
+    writeFileSync(join(dir, "scene.json"), body);
+    const r = await runCheck(dir, { draw: false });
+    assert.equal(r.ok, false, body);
+    assert.equal(r.checks.E1, "fail", body);
+    if (body !== "null") has(r.errors, /^E1 scene\.json: not a JSON object$/);
+  }
+  // (e) only: ["e1"] keeps E1, as --only e1 does on the command line.
+  const r = await runCheck(join(sdk, "starter"), { draw: false, only: [" e1"] });
+  assert.ok("E1" in r.checks, JSON.stringify(r.checks));
+});
+
+await test("the MCP server's check tool: quick says the real runs, only takes lower case", async () => {
+  // (f) Asked over stdio, as a client asks.
+  const mcp = spawn(process.execPath, [join(sdk, "mcp", "server.mjs")], { stdio: ["pipe", "pipe", "ignore"] });
+  const answers = new Map();
+  createInterface({ input: mcp.stdout }).on("line", (l) => { try { const m = JSON.parse(l); answers.get(m.id)?.(m); } catch {} });
+  const call = (id, method, params) => new Promise((ok, no) => {
+    const timer = setTimeout(() => no(new Error(`${method}: no answer`)), 20000);
+    answers.set(id, (m) => { clearTimeout(timer); ok(m); });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  });
+  try {
+    await call(1, "initialize", {});
+    const tools = (await call(2, "tools/list", {})).result.tools;
+    const check = tools.find((t) => t.name === "scene_check");
+    assert.ok(check, tools.map((t) => t.name).join(", "));
+    assert.equal(check.inputSchema.properties.quick.description,
+      `Shorter runs: flashes over ${RUNS.quick.seconds} s at ${RUNS.quick.fps} fps instead of ${RUNS.full.seconds} s at ${RUNS.full.fps} fps`);
+    const only = new RegExp(check.inputSchema.properties.only.items.pattern);
+    for (const id of ["e7", "E7", "m12", "H1"]) assert.ok(only.test(id), id);
+    assert.ok(!only.test("x7"));
+    const catalog = JSON.parse((await call(3, "tools/call", { name: "scene_catalog", arguments: {} })).result.content[0].text);
+    assert.deepEqual(catalog.packageGrants, PACKAGE_GRANTS);
+    assert.equal(catalog.capabilities.agents.packages, false);
+  } finally {
+    mcp.kill();
+  }
+});
+
 await test("the app reserves the built-in ids the SDK does", () => {
   const swift = join(sdk, "..", "mac", "Sources", "Shared", "ScenePackages.swift");
   const src = existsSync(swift) ? readFileSync(swift, "utf8") : "";
@@ -369,7 +690,7 @@ await test("images: built-in scenes only, their shader may sample them, and thei
   const built = manifest({ builtIn: true });
   assert.deepEqual(checkDefinition(def, built, host).errors.filter((e) => /images|texture/.test(e)), []);
   has(checkDefinition({ ...def, images: ["../a.png"] }, built, host).errors, /images: "\.\.\/a\.png"/);
-  has(checkDefinition({ ...def, images: ["a.png", "b.png", "c.png", "d.png", "e.png"] }, built, host).errors, /at most 4/);
+  has(checkDefinition({ ...def, images: Array.from({ length: 17 }, (_, i) => `i${i}.png`) }, built, host).errors, /at most 16/);
   // Without images, sampling a texture of its own is still refused.
   has(checkDefinition({ ...def, images: undefined }, built, host).errors, /samples a texture of its own/);
   // The header declares one sampler per image, and RESERVED keeps params off their names.
@@ -403,7 +724,14 @@ await test("brains: no clock, deterministic, time-based", () => {
   assert.equal(ok.registered[0].agents.step, FUNCTION_MARK);
   assert.deepEqual(checkDefinition(ok.registered[0], manifest(), host).errors.filter((e) => /must be a function/.test(e)), []);
   has(scene("brain-date", brain("st.x = Date.now();"), "ambient").brain.errors, /Date is not available/);
-  has(scene("brain-random", brain("st.x += Math.random() * dt;"), "ambient").brain.warnings, /Math.random/);
+  // Runs that differ are an error that names Math.random when it is the cause; a call that never reaches the output
+  // only warns.
+  const random = scene("brain-random", brain("st.x += Math.random() * dt;"), "ambient").brain;
+  has(random.warnings, /Math.random/);
+  has(random.errors, /^E1 brain: two runs from init\(\) with the same input differ \(it calls Math\.random \d+ times; seed your own generator\)/);
+  const unused = scene("brain-random-unused", brain("st.r = Math.random() * 0; st.x += dt * 0.1;"), "ambient").brain;
+  has(unused.warnings, /Math.random/);
+  assert.deepEqual(unused.errors, []);
   // E13, motion timing: the hosts step a brain in fixed ticks of a 120th of a second whatever the frame rate, so even one
   // that moves a set amount a step (and eases as it goes) lands in the same place after any frame history; one whose
   // write() counts the frames doesn't.
@@ -415,15 +743,41 @@ await test("brains: no clock, deterministic, time-based", () => {
   has(scene("brain-write-frames", brain("st.x += dt;", "st.f = (st.f || 0) + 1; out[0] = st.x + st.f * 0.01;"), "ambient").brain.errors, /^E13 brain: 10 s at .* away from 120 frames a second \(limit 0\.2%\): what it writes depends on how many frames there were/);
   // A brain over 1 ms a step is a cost to report, not a hang: its 10-minute run is skipped, so it isn't stopped. Its
   // three runs are shortened to fit, never skipped, so a slow brain that leaves NaN or differs run to run still fails.
-  // About 8 ms a frame here, in 8 s: checked even on a machine some 5 times slower.
-  const slow = scene("brain-slow", "var calls = 0;\n" + brain("calls++; for (let i = 0; i < 1e6; i++) st.x = st.x * 0.999999 + dt * 1e-9;", "out[0] = st.x + calls * 1e-3; out[1] = NaN;"), "ambient", 8000);
+  // About 1.7 ms a frame on the dev Mac, but some 20 times that in an emulated x86 container under load, so no fixed
+  // budget fits every machine: with a budget of B ms, the runs are shortened only past B / 7200 ms a frame (10 s at
+  // 1.5 × 480 frames' worth) and can't be checked at all past about B / 240 (the 1 s probe's 60 frames plus a quarter
+  // second's 180), a window of 30 times. So this test's own budget (authors always get 40 s) is sized from the same
+  // loop timed here first, to sit in the middle of that window: about 5 times from either edge.
+  // A frame is two ticks of the step; three frames warm it up, then the middle of five is taken.
+  const slowStep = (st, dt) => { for (let i = 0; i < 6e5; i++) st.x = st.x * 0.999999 + dt * 1e-9; };
+  const slowLoop = { x: 0 }, frameMs = [];
+  for (let k = 0; k < 8; k++) {
+    const t0 = process.hrtime.bigint();
+    slowStep(slowLoop, 1 / 120); slowStep(slowLoop, 1 / 120);
+    if (k >= 3) frameMs.push(Number(process.hrtime.bigint() - t0) / 1e6);
+  }
+  frameMs.sort((p, q) => p - q);
+  const slowMs = Math.max(2000, Math.round(1300 * frameMs[2]));
+  const slow = scene("brain-slow", "var calls = 0;\n" + brain("calls++; for (let i = 0; i < 6e5; i++) st.x = st.x * 0.999999 + dt * 1e-9;", "out[0] = st.x + calls * 1e-3; out[1] = NaN;"), "ambient", slowMs);
   assert.equal(slow.error, undefined);
   has(slow.brain.errors, /^E1 brain: write\(\) left NaN or infinite values/);
   has(slow.brain.errors, /^E1 brain: two runs from init\(\) with the same input differ/);
   if (slow.brain.msPerStep > 1) {
     has(slow.brain.warnings, /^A4 brain: .* ms a frame/);
     assert.equal(slow.brain.stateBytes, undefined);
+    // Shortened, never skipped.
+    const at = `${slow.brain.msPerStep.toFixed(2)} ms a frame (${frameMs[2].toFixed(2)} timed here), ${slow.brain.seconds} s a run in ${slowMs / 1000} s`;
+    assert.ok(slow.brain.seconds > 0 && slow.brain.seconds < 10, at);
   }
+  // Too slow to be checked at all: the probe's NaN is still said, before the budget error. Its step is 4 times
+  // brain-slow's, and its budget is sized from what brain-slow just cost here, so on any machine the probe (60 frames)
+  // fits with half the budget to spare while a quarter second of runs (180 frames) needs about twice what is left.
+  const slowNanMs = Math.round(120 * 4 * slow.brain.msPerStep);
+  const slowNan = scene("brain-slow-nan", brain("for (let i = 0; i < 24e5; i++) st.x = st.x * 0.999999 + dt * 1e-9;", "out[0] = st.x; out[1] = NaN;"), "ambient", slowNanMs);
+  assert.equal(slowNan.error, undefined);
+  assert.equal(slowNan.brain.errors.length, 2, slowNan.brain.errors.join("\n"));
+  assert.match(slowNan.brain.errors[0], /^E1 brain: write\(\) left NaN or infinite values$/);
+  assert.match(slowNan.brain.errors[1], /^E1 brain: at .* ms a frame it can't be checked in [\d.]+ s/);
   // A NaN in both runs is said as NaN, not as the runs differing.
   const nan = scene("brain-nan", brain("st.x += dt * 0.1;", "out[0] = st.x; out[1] = NaN;"), "ambient");
   has(nan.brain.errors, /write\(\) left NaN/);
@@ -476,7 +830,7 @@ await test("a scene and its brain can't reach the machine checking them", () => 
   assert.equal(proto.registered[0].themes[0].polluted, undefined);
 });
 
-await test("bundles: parseBundle reads as the app does, and filesSha256 survives signing again (mm-8822)", () => {
+await test("bundles: parseBundle reads as the app does, and filesSha256 survives signing again", () => {
   const b = makeBundle({ "scene.json": Buffer.from("{}"), "scene.js": Buffer.from("x") });
   assert.deepEqual(parseBundle(Buffer.from(JSON.stringify(b))).bundle, b);
   assert.match(parseBundle(Buffer.from("nope")).error, /isn't JSON/);
@@ -547,6 +901,71 @@ await test("bundles: hashes, signatures, tampering", () => {
   has(verifyBundle(bare).errors, /README.md can't be read/);
 });
 
+await test("what an added scene can't do yet: every page holds the catalog's list, and the markers are whole", () => {
+  const md = notYetMarkdown().trim();
+  const pages = sdkPages(sdk).map((p) => [p, readFileSync(join(sdk, p), "utf8")]);
+  const contract = ["vendor/scene-contract.md", readFileSync(join(sdk, "vendor", "scene-contract.md"), "utf8")];
+  let docs = 0;
+  for (const [page, text] of [...pages, contract]) {
+    for (const body of markerBodies(text)) {
+      assert.equal(body.trim(), md, `${page}: the not-yet list differs from the catalog's; run npm run docs (npm run vendor in the repo)`);
+      if (page !== contract[0]) docs++;
+    }
+  }
+  assert.ok(docs >= 1, "no page under docs/ holds the not-yet list");
+  assert.equal(markerBodies(contract[1]).length, 1, "vendor/scene-contract.md holds the not-yet list once");
+  // A marker left open, closed twice or nested fails.
+  assert.throws(() => markerSpans(`${NOT_YET_START}\nx\n`), /never closed/);
+  assert.throws(() => markerSpans(`x\n${NOT_YET_END}\n`), /without/);
+  assert.throws(() => markerSpans(`${NOT_YET_START}\n${NOT_YET_START}\n${NOT_YET_END}\n`), /never closed/);
+  assert.throws(() => markerSpans(`${NOT_YET_START}\n${NOT_YET_END}\n${NOT_YET_END}\n`), /without/);
+  // The writer gives what the reader expects, and the contract's form survives packageContract with plain markers.
+  assert.equal(markerBodies(writeBetween(`a\n${NOT_YET_START}\nold\n${NOT_YET_END}\nb\n`, notYetMarkdown()))[0].trim(), md);
+  const repo = writeContract(`a\n\n${NOT_YET_START}\n${NOT_YET_END}\n`);
+  assert.equal(markerBodies(packageContract(repo))[0].trim(), md);
+  if (existsSync(join(sdk, "..", "web", "scenes", "README.md"))) {
+    const text = readFileSync(join(sdk, "..", "web", "scenes", "README.md"), "utf8");
+    assert.equal(writeContract(text), text, "web/scenes/README.md's not-yet list is stale; run npm run vendor"); // repo-only message
+  }
+});
+
+await test("what an added scene can't do yet is true: each row is what the app refuses or never loads", () => {
+  // Every capability and feed the app won't give an added scene is on the list, and nothing it gives is.
+  const rows = notYet();
+  const listed = new Set(rows.filter((r) => r.kind !== "definition").flatMap((r) => r.keys));
+  for (const [k, c] of Object.entries(CAPABILITIES)) assert.equal(listed.has(k), c.packages === false, `capability ${k}`);
+  for (const [k, f] of Object.entries(FEEDS)) assert.equal(listed.has(k), f.packages === false, `feed ${k}`);
+  assert.deepEqual(rows.filter((r) => r.kind === "definition").map((r) => r.key), DEFINITION_NOT_YET.map((d) => d.key));
+  const plain = { id: "test-scene", name: "Test", params: [], frag: "void main() { outColor = vec4(u_ground, 1.0); }" };
+  const refusal = (over, def = plain) => appRefusal({ "scene.json": Buffer.from(JSON.stringify(manifest(over))), "scene.def.json": Buffer.from(canonical(def)) }, { metal: false });
+  assert.equal(refusal({}), null, "the plain package is one the app takes");
+  for (const r of rows) {
+    if (r.kind === "capability") assert.ok(refusal({ capabilities: { [r.key]: "A reason in a short sentence." } }), `${r.key}: the app takes it`);
+    else if (r.kind === "feeds") for (const f of r.keys) assert.ok(refusal({ feeds: { a: f } }), `${f}: the app takes it`);
+    else if (r.key === "drift") assert.ok(refusal({}, { ...plain, params: [{ key: "a", label: "A", min: 0, max: 1, default: 0.5, drift: [[0, 0], [1, 1]] }] }));
+    else if (r.key === "images") {
+      // Taken but never loaded: the definition passes, and no image can go in a bundle.
+      assert.equal(refusal({}, { ...plain, images: ["palm.png"] }), null);
+      assert.ok(!ALLOWED_PATH.test("palm.png") && !ALLOWED_PATH.test("images/test-scene/palm.png"));
+    } else if (r.key === "coarse") {
+      // Taken but drawn without its coarse pass: no coarse Metal can go in a bundle.
+      assert.equal(refusal({}, { ...plain, coarse: { every: 4, frag: "void main() { outColor = vec4(0.0); }" } }), null);
+      assert.ok(!ALLOWED_PATH.test("metal/test-scene.coarse.metal") && !ALLOWED_PATH.test("metal/test-scene.coarse.json"));
+    } else if (r.key === "passes") {
+      // Taken but drawn without its passes (the app reads them for its own scenes only): no pass Metal can go in a bundle.
+      assert.equal(refusal({}, { ...plain, passes: [{ id: "tint", size: [1, 1], once: true, frag: "void main() { outColor = vec4(0.0); }" }] }), null);
+      assert.ok(!ALLOWED_PATH.test("metal/test-scene.tint.metal") && !ALLOWED_PATH.test("metal/test-scene.tint.json"));
+    } else if (r.key === "volumes") {
+      // Taken but never loaded: a volume's PNG can't go in a bundle.
+      assert.equal(refusal({}, { ...plain, volumes: [{ file: "noise.png", tiles: [2, 2] }] }), null);
+      assert.ok(!ALLOWED_PATH.test("noise.png") && !ALLOWED_PATH.test("images/test-scene/noise.png"));
+    } else assert.fail(`${r.key}: no proof for this row; add one`);
+    assert.equal(r.app, r.kind === "definition" ? DEFINITION_NOT_YET.find((d) => d.key === r.key).app : "refuses");
+  }
+  // The line an agent always holds names every row.
+  for (const r of rows) assert.ok(notYetLine().includes(r.kind === "feeds" ? "live feeds" : r.keys[0]), r.key);
+});
+
 await test("verify, sign and install refuse what the app refuses, in its words", () => {
   const ok = bundleFiles();
   assert.equal(appRefusal(ok), null);
@@ -571,7 +990,7 @@ await test("verify, sign and install refuse what the app refuses, in its words",
     "its Metal version is not valid: it asks for u_mMix, which the app doesn't give it");
   assert.equal(appRefusal(bundleFiles(base(menu("crossfade: true,")), {}, { members: { u_m: { offset: 28, type: "float" }, u_mMix: { offset: 32, type: "vec4", count: 2, stride: 16 } }, size: 64 })), null);
   has(refused(bundleFiles(base('stereo: "yes",'))), /scene.def.json: stereo must be true or false/);
-  // adaptiveDraw (mm-7651): the app reads a block it can't use as absent and never refuses for it; verify says why.
+  // adaptiveDraw: the app reads a block it can't use as absent and never refuses for it; verify says why.
   assert.equal(appRefusal(bundleFiles(base("adaptiveDraw: { maxGapMs: 100 },"))), null);
   assert.deepEqual(verifyBundle(makeBundle(bundleFiles(base("adaptiveDraw: { maxGapMs: 100 },")))).errors, []);
   assert.equal(appRefusal(bundleFiles(base("adaptiveDraw: { maxGapMs: 5 },"))), null);
@@ -613,7 +1032,7 @@ await test("scene API 2: the grid and stems are API 2's, and reading them is hea
   assert.equal(appRefusal(bundleFiles(lockParam, { api: 2 })), "a param's name (lock) is not one the app can give a scene");
 });
 
-await test("heard beats and the grid's pulses come at most three a second at any tempo (mm-8107)", () => {
+await test("heard beats and the grid's pulses come at most three a second at any tempo", () => {
   // Heard beats: kicks every 0.125 s (a 55 Hz thump over a quiet hum) pushed in 1/120 s chunks.
   const RATE = MMAudio.RATE, per = Math.round(RATE / 120);
   const heard = (every, seconds) => {
@@ -774,7 +1193,7 @@ await test("check and pack refuse what the app refuses, before it goes anywhere"
   const fullRate = manifest({ capabilities: { "full-rate": "Fast motion needs every refresh." } });
   has(errs("", fullRate), /declares "full-rate" but scene.js doesn't say fullRate: true; the app refuses the scene/);
   assert.deepEqual(errs("fullRate: true,", fullRate), []);
-  // adaptiveDraw (mm-7651): a gap of 34 to 1000 ms, never on a music or feedback scene; a fullRate or noTemporal one may.
+  // adaptiveDraw: a gap of 34 to 1000 ms, never on a music or feedback scene; a fullRate or noTemporal one may.
   const adaptive = (e) => e.filter((x) => /adaptiveDraw/.test(x));
   for (const ms of [34, 67, 100, 1000]) assert.deepEqual(adaptive(errs(`adaptiveDraw: { maxGapMs: ${ms} },`)), [], `${ms} ms`);
   for (const v of ["33", "1001", "0", '"100"', "true", "null", "Infinity", "NaN"]) has(errs(`adaptiveDraw: { maxGapMs: ${v} },`), /adaptiveDraw.maxGapMs must be a number of milliseconds from 34 to 1000/);
@@ -1608,7 +2027,7 @@ await test("the app's checks and the SDK's mirror haven't drifted (ScenePackages
     /^it isn't a file$/, /^it is larger than \{\} MB$/, /^it isn't a Motion Magic scene/, /^it holds an unexpected file/, /doesn't match its checksum/, /^its file list doesn't match/,
     // Whom this build trusts: the marketplace's keys and this Mac's dev keys are the app's alone.
     /(isn't signed by|isn't from) the Motion Magic marketplace/,
-    // The marketplace's revoked-scenes list ships with the app (SceneRevoked, mm-6116): a maker's own bundle is never on it.
+    // The marketplace's revoked-scenes list ships with the app (SceneRevoked): a maker's own bundle is never on it.
     /^This scene was withdrawn from the Motion Magic marketplace\.$/,
     // What is installed already on this Mac, its file's name there, and asking the person.
     /would replace/, /is already installed/, /^the copy installed now has a dev key signature/, /is installed, and this one isn't newer/, /^its file name doesn't match its id/, /needs your OK/,
@@ -1641,6 +2060,99 @@ await test("the app's checks and the SDK's mirror haven't drifted (ScenePackages
     const m = find(dk, "DevKeys.swift", `Refusal.${k}`, new RegExp(`case \\.${k}:\\s*return String\\(localized: "([^"]*)"`));
     assert.equal(m[1], text, `DevKeys.Refusal.${k}`);
   }
+});
+
+await test("one home: no lib module but catalog.mjs defines a definition limit or pattern", () => {
+  const NAMES = /\b(?:const|let)\s+(ID_RE|KEY_RE|HEX_RE|MAX_FRAG|MAX_METAL|PALETTE_ROLES|LOOK_KEYS|PARAM_FLAGS|DECLARED_TAGS|RESERVED_KEYS|GRID_KEYS|ADAPTIVE_GAP_MS)\s*=/;
+  // The literal forms a copy would take: the hex and id patterns, the shader cap, and an inline audio-name list.
+  const LITERALS = [["the hex pattern", "/^#[0-9a-fA-F]{6}$/"], ["the id pattern", "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"], ["the shader cap", "256 * 1024"],
+    ["the shader cap", "256 << 10"], ["the audio names", "u_level|u_bass"]];
+  const copies = [];
+  for (const f of readdirSync(join(sdk, "lib")).filter((f) => f.endsWith(".mjs") && f !== "catalog.mjs")) {
+    const src = readFileSync(join(sdk, "lib", f), "utf8");
+    const m = src.match(NAMES);
+    if (m) copies.push(`lib/${f} defines ${m[1]}`);
+    for (const [what, lit] of LITERALS) if (src.includes(lit)) copies.push(`lib/${f} spells out ${what} (${lit})`);
+  }
+  assert.deepEqual(copies, [], "import these from lib/catalog.mjs instead");
+});
+
+await test("the Random palette fixture is what lib/palette.mjs gives", () => {
+  const committed = JSON.parse(readFileSync(join(sdk, "test", "fixtures", "random-palette.json"), "utf8"));
+  assert.deepEqual(committed, randomPaletteFixture(), "test/fixtures/random-palette.json: run node test/vendor.mjs (mac/Tests/PaletteChecks.swift reads it)");
+  assert.ok(committed.cases.length >= 14, `${committed.cases.length} cases`);
+  assert.ok(committed.cases.some((c) => c.base + Math.min(...HARMONIES[c.harmony][1]) < 0), "a case whose hues wrap past 0");
+});
+
+await test("the definition's limits and mirrored lists haven't drifted from the app", () => {
+  const root = join(sdk, ".."), shared = join(root, "mac", "Sources", "Shared");
+  if (!existsSync(shared)) skip(OUTSIDE);
+  const read = (f) => readFileSync(join(root, f), "utf8");
+  const PK = "ScenePackages.swift", LIB = "SceneLibrary.swift", SET = "Settings.swift", MR = "MetalRenderer.swift", LF = "LiveFeeds.swift", RP = "SettingsUI/RandomPalette.swift";
+  const src = Object.fromEntries([PK, LIB, SET, MR, LF, RP].map((f) => [f, read(join("mac", "Sources", "Shared", f))]));
+  const find = (file, name, re) => { const m = src[file].match(re); assert.ok(m, `can't find ${name} in ${file}; update this test with the Swift`); return m; };
+  const strings = (s) => [...s.matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+  const list = (file, name, re) => strings(find(file, name, re)[1]);
+  const same = (got, want, name) => assert.deepEqual(got, want, `${name}: the app's against the SDK's`);
+  const sorted = (a) => [...a].sort();
+  // ScenePackages: the caps, the look range and the patterns.
+  same(Number(find(PK, "the themes cap", /guard themes\.count <= (\d+) else/)[1]), APP_BOUNDS.themes, "the themes cap");
+  const tags = find(PK, "the tags cap", /list\.count <= (\d+), list\.allSatisfy\(\{ \$0 is String && text\(\$0, max: (\d+)\) \}\)/);
+  same(Number(tags[1]), APP_BOUNDS.tags, "the tags cap");
+  same(Number(tags[2]), APP_BOUNDS.tag, "the tag length");
+  same(Number(find(PK, "the options cap", /options\.count <= (\d+) else/)[1]), APP_BOUNDS.options, "the options cap");
+  const look = find(PK, "the look range", /AmbientSettings\.lookDefaults\[key\] != nil && \(([\d.]+) \.\.\. ([\d.]+)\)\.contains\(n\)/);
+  same([Number(look[1]), Number(look[2])], APP_BOUNDS.look, "the look range");
+  for (const [name, re] of [["idPattern", ID_RE], ["keyPattern", KEY_RE], ["hexPattern", HEX_RE]])
+    same(find(PK, name, new RegExp(`static let ${name} = try\\? NSRegularExpression\\(pattern: #"([^"]*)"#\\)`))[1], re.source, name);
+  // SceneLibrary: the roles, the reserved names, presets, minDetail and the adaptive gap.
+  same(list(LIB, "paletteRoles", /static let paletteRoles = \[([^\]]*)\]/), PALETTE_ROLES, "SceneDef.paletteRoles");
+  same(sorted(list(LIB, "reserved", /static let reserved: Set<String> = \[([^\]]*)\]/)), sorted(RESERVED_KEYS), "SceneLibrary.reserved");
+  same(sorted(list(LIB, "gridReserved", /static let gridReserved: Set<String> = \[([^\]]*)\]/)), sorted(GRID_KEYS), "SceneLibrary.gridReserved");
+  same(Number(find(LIB, "the presets cap", /return ScenePreset\(id: pid[\s\S]{0,120}?\}\.prefix\((\d+)\)/)[1]), APP_BOUNDS.presets, "the presets cap");
+  const md = find(LIB, "the minDetail clamp", /minDetail: min\(1, max\(([\d.]+), \(d\["minDetail"\] as\? NSNumber\)\?\.doubleValue \?\? ([\d.]+)\)\)/);
+  same(Number(md[1]), APP_BOUNDS.minDetail.clamp, "the minDetail clamp");
+  same(Number(md[2]), APP_BOUNDS.minDetail.default, "the minDetail default");
+  const gap = find(LIB, "adaptiveGapMs", /static let adaptiveGapMs: ClosedRange<Double> = ([\d.]+) \.\.\. ([\d.]+)/);
+  same([Number(gap[1]), Number(gap[2])], ADAPTIVE_GAP_MS, "adaptiveGapMs");
+  // Settings: the look's keys and the brand palette, and web/runtime.js's copy of it.
+  same(sorted([...find(SET, "lookDefaults", /static let lookDefaults: \[String: Double\] = \[([^\]]*)\]/)[1].matchAll(/"(\w+)":/g)].map((x) => x[1])), sorted(LOOK_KEYS), "AmbientSettings.lookDefaults' keys");
+  const pairs = (s) => Object.fromEntries([...s.matchAll(/"?(\w+)"?: "(#[0-9a-fA-F]{6})"/g)].map((x) => [x[1], x[2]]));
+  same(pairs(find(SET, "brand", /static let brand: \[String: String\] = \[([^\]]*)\]/)[1]), BRAND, "AmbientSettings.brand");
+  const runtime = read(join("web", "runtime.js")).match(/const BRAND = \{([^}]*)\};/);
+  assert.ok(runtime, "can't find BRAND in web/runtime.js; update this test");
+  same(pairs(runtime[1]), BRAND, "web/runtime.js BRAND");
+  // MetalRenderer: the uniform block's cap, the layout's lists and the crossfade's shares.
+  same(Number(find(MR, "SceneLayout.maxSize", /static let maxSize = (\d+)\n\s*static let widths/)[1]), APP_BOUNDS.uniformBlock, "SceneLayout.maxSize");
+  same(Object.fromEntries([...find(MR, "SceneLayout.widths", /static let widths = \[([^\]]*)\]/)[1].matchAll(/"(\w+)": (\d+)/g)].map((x) => [x[1], Number(x[2])])),
+    Object.fromEntries(SCENE_LAYOUT.widths), "SceneLayout.widths");
+  for (const k of ["house", "music", "stereo", "grid"])
+    same(sorted(list(MR, `SceneLayout.${k}`, new RegExp(`static let ${k}: Set<String> = \\[([^\\]]*)\\]`))), sorted(SCENE_LAYOUT[k]), `SceneLayout.${k}`);
+  same(Number(find(MR, "the crossfade's shares", /put\("u_\\\(k\)Mix", m\.prefix\((\d+)\)/)[1]), APP_BOUNDS.crossfadeOptions, "the crossfade options (u_<key>Mix)");
+  // LiveFeeds: every feed the app computes is one the SDK lists, and the ones it lists beyond those are the app's own note.
+  const weather = list(LF, "Feeds.weather", /static let weather = \[([^\]]*)\]/).map((k) => `weather.${k}`);
+  const sun = find(LF, "Feeds.sun", /static let sun = "([^"]*)"/)[1];
+  const clock = find(LF, "Feeds.sunHour", /static let sunHour = "([^"]*)", sunLatitude = "([^"]*)"/).slice(1, 3);
+  const appFeeds = [...weather, sun, ...clock];
+  find(LF, "Feeds.all", /static let all = placed\.union\(clock\)/);
+  same(appFeeds.filter((f) => !Object.hasOwn(FEEDS, f)), [], "feeds the app computes that the SDK doesn't list");
+  const more = find(LF, "the SDK's other feeds", /The SDK lists more \(([^)]*)\)/)[1].split(/,\s*/);
+  same(sorted(Object.keys(FEEDS).filter((f) => !appFeeds.includes(f))), sorted(more), "the feeds the SDK lists beyond Feeds.all");
+  // RandomPalette: its roles, harmonies and ranges (the fixture holds what they give, mac/Tests/PaletteChecks.swift).
+  same(list(RP, "RandomPalette.roles", /static let roles = \[([^\]]*)\]/), PALETTE_ROLES, "RandomPalette.roles");
+  const harmonies = find(RP, "RandomPalette.harmonies", /harmonies: \[\(name: String, offsets: \[Double\]\)\] = \[([\s\S]*?)\n\s*\]/)[1];
+  same([...harmonies.matchAll(/\("([^"]+)", \[([-\d, ]+)\]\)/g)].map((x) => [x[1], x[2].split(/,\s*/).map(Number)]), HARMONIES, "RandomPalette.harmonies");
+  const R = "([\\d.]+) \\.\\.\\. ([\\d.]+)";
+  const rows = [...src[RP].matchAll(new RegExp(`\\(${R}, ${R}, ${R}, ${R}\\), // (\\w+)`, "g"))];
+  same(rows.map((x) => x[9]), PALETTE_ROLES, "RandomPalette.ranges' roles");
+  for (const x of rows) {
+    const n = x.slice(1, 9).map(Number), role = x[9];
+    same([[n[0], n[1]], [n[2], n[3]]], RANDOM_RANGES.normal[role], `RandomPalette.ranges, ${role}`);
+    same([[n[4], n[5]], [n[6], n[7]]], RANDOM_RANGES.mono[role], `RandomPalette.ranges, ${role} (one hue)`);
+  }
+  // Remix: ground and raised take two of the three darkest (lib/palette.mjs remix).
+  find(RP, "darkest's three", /roles\.sorted \{ luminance\(palette\[\$0\]\) < luminance\(palette\[\$1\]\) \}\.prefix\(3\)/);
+  find(RP, "remix's two", /let back = Array\(dark\.shuffled\(using: &g\)\.prefix\(2\)\)/);
 });
 
 /**
@@ -1691,7 +2203,7 @@ await test("dev keys: the Mac keychain round trip, through the CLI (test VMs: MM
 
 await test("the contribution addresses are the same in every guide and the server", () => {
   const docs = ["README.md", "CONTRIBUTING.md", "docs/getting-started.md", "docs/submitting.md", "docs/dev-keys.md", "starter/CLAUDE.md", "starter/README.md", "starter/LICENSE"];
-  const all = docs.map((f) => readFileSync(join(sdk, f), "utf8")).join("\n") + readFileSync(join(sdk, "mcp", "server.mjs"), "utf8");
+  const all = docs.map((f) => readFileSync(join(sdk, f), "utf8")).join("\n") + ["server.mjs", "tools.mjs"].map((f) => readFileSync(join(sdk, "mcp", f), "utf8")).join("\n");
   for (const url of all.match(/https:\/\/sieveme\.com\/motion-magic\/scenes\/[a-z]+/g) ?? []) {
     assert.ok([CONTRIBUTING.submit, CONTRIBUTING.commercial, CONTRIBUTING.terms].includes(url), url);
   }
@@ -1717,8 +2229,11 @@ await test("the MCP server guides dev keys and contributing: tool, resources, pr
     const init = (await call("initialize", {})).result;
     assert.deepEqual(Object.keys(init.capabilities).sort(), ["prompts", "resources", "tools"]);
     assert.ok(init.instructions.includes(CONTRIBUTING.submit));
+    assert.ok(init.instructions.includes(notYetLine()), "the instructions carry what an added scene can't do yet");
     assert.match(init.instructions, /scene_dev_key/);
-    assert.match(init.instructions, /\nDev key: /);
+    // Static: no keychain query at session start, so no live Dev key line; the trigger stays.
+    assert.doesNotMatch(init.instructions, /\nDev key: /);
+    assert.match(init.instructions, /Call scene_dev_key about keys, signing or 'unsigned', and before packing for anyone else/);
     const tools = (await call("tools/list")).result.tools.map((t) => t.name);
     assert.ok(tools.includes("scene_dev_key"), tools.join());
     const status = (await call("tools/call", { name: "scene_dev_key", arguments: { dir: tmp } })).result;
@@ -1727,7 +2242,8 @@ await test("the MCP server guides dev keys and contributing: tool, resources, pr
     assert.match(status.content[0].text, /Rules:/);
     assert.equal(JSON.parse(status.content[1].text).cert, null);
     const uris = (await call("resources/list")).result.resources.map((r) => r.uri);
-    assert.deepEqual(uris, ["mmscene://docs/getting-started", "mmscene://docs/scene-api", "mmscene://docs/dev-keys", "mmscene://docs/submitting", "mmscene://dev-key/status"]);
+    assert.deepEqual(uris, ["mmscene://docs/getting-started", "mmscene://docs/scene-api", "mmscene://docs/dev-keys", "mmscene://docs/submitting",
+      "mmscene://docs/standard", "mmscene://docs/api-2", "mmscene://docs/bundle", "mmscene://docs/built-in-only", "mmscene://docs/platforms", "mmscene://docs/stability", "mmscene://dev-key/status"]);
     const guide = (await call("resources/read", { uri: "mmscene://docs/dev-keys" })).result.contents[0];
     assert.match(guide.text, /^# Dev keys/);
     assert.ok(JSON.parse((await call("resources/read", { uri: "mmscene://dev-key/status" })).result.contents[0].text).steps.length);
@@ -1735,20 +2251,285 @@ await test("the MCP server guides dev keys and contributing: tool, resources, pr
     assert.deepEqual((await call("prompts/list")).result.prompts.map((p) => p.name), ["set-up-dev-key", "submit-for-review"]);
     const submit = (await call("prompts/get", { name: "submit-for-review" })).result.messages[0].content.text;
     assert.ok(submit.includes(CONTRIBUTING.submit) && /never my email/.test(submit) && /listing\.price to "free"/.test(submit));
+    assert.match(submit, /ported from another site or person; if so, name the source and its license in credits/);
     assert.match((await call("prompts/get", { name: "set-up-dev-key" })).result.messages[0].content.text, /scene_dev_key/);
     const contract = (await call("tools/call", { name: "scene_contract", arguments: {} })).result.content[0].text;
     assert.match(contract, /# Dev keys: sign your scenes/);
   } finally { mcp.kill("SIGKILL"); await exited; }
 });
 
+/** The MCP server over stdio for the protocol tests: call(method, params) resolves to the whole answer (or { late }
+ *  after `timeout` ms), and its promise carries the request's id; lines holds every stdout line. The third argument:
+ *  notes (every notification the server sent, with the time it came), note(method, params) to send one, and the
+ *  process. respond(request) answers the server's own requests (roots/list); without it they go unanswered. */
+async function mcpSession(fn, { command = process.execPath, args = [join(sdk, "mcp", "server.mjs")], cwd, respond, timeout = 20000 } = {}) {
+  const mcp = spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], cwd });
+  const waiting = new Map(), lines = [], notes = [];
+  let id = 0;
+  createInterface({ input: mcp.stdout }).on("line", (l) => {
+    lines.push(l);
+    let m; try { m = JSON.parse(l); } catch { return; }
+    if (m?.method && m.id !== undefined) { const result = respond?.(m); if (result !== undefined) mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) + "\n"); return; }
+    if (m?.method) return notes.push({ ...m, at: Date.now() });
+    waiting.get(m?.id)?.(m);
+  });
+  const call = (method, params) => {
+    const i = ++id;
+    const p = new Promise((ok) => {
+      const timer = setTimeout(() => ok({ late: true }), timeout);
+      waiting.set(i, (m) => { clearTimeout(timer); waiting.delete(i); ok({ ...m, at: Date.now() }); });
+      mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: i, method, params }) + "\n");
+    });
+    p.id = i;
+    return p;
+  };
+  const note = (method, params) => mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, ...(params ? { params } : {}) }) + "\n");
+  const exited = new Promise((ok) => mcp.on("exit", ok));
+  try { return await fn(call, lines, { notes, note, mcp, exited }); } finally { mcp.kill("SIGKILL"); await exited; }
+}
+/** Every process under pid, from one ps listing. */
+function processTree(pid) {
+  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" }).trim().split("\n").map((r) => r.trim().split(/\s+/).map(Number));
+  const out = [], todo = [pid];
+  while (todo.length) { const p = todo.pop(); for (const [c, pp] of rows) if (pp === p) { out.push(c); todo.push(c); } }
+  return out;
+}
+const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+/** Waits until test() holds, checking every 50 ms, up to ms; resolves to whether it did. */
+async function until(test, ms) { const end = Date.now() + ms; while (Date.now() < end) { if (test()) return true; await sleep(50); } return test(); }
+/** The progress messages for one token, with their counters. */
+const progressOf = (notes, token) => notes.filter((m) => m.method === "notifications/progress" && m.params.progressToken === token);
+/** A step's name from a progress message, "<step> (<n> s)". */
+const stepOf = (m) => m.params.message.replace(/ \(\d+ s\)$/, "");
+const MCP_SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_READ_ONLY = ["scene_catalog", "scene_check", "scene_contract", "scene_dev_key", "scene_still"];
+
+await test("the MCP server negotiates its protocol version and calls itself mm-scene", async () => {
+  await mcpSession(async (call, lines) => {
+    for (const v of MCP_SUPPORTED) assert.equal((await call("initialize", { protocolVersion: v })).result.protocolVersion, v);
+    // Never the echo: a version it doesn't know, or none, gets the newest it speaks.
+    for (const params of [{ protocolVersion: "1999-01-01" }, {}, { protocolVersion: 20251125 }]) {
+      const init = (await call("initialize", params)).result;
+      assert.equal(init.protocolVersion, MCP_SUPPORTED[0], JSON.stringify(params));
+      assert.deepEqual(init.serverInfo.name, "mm-scene");
+    }
+    // A request naming its revision in _meta: one it speaks is served, another is -32022 with the list.
+    const meta = (v) => ({ _meta: { "io.modelcontextprotocol/protocolVersion": v } });
+    assert.deepEqual((await call("ping", meta("2025-06-18"))).result, {});
+    const refused = await call("tools/list", meta("2026-07-28"));
+    assert.equal(refused.error?.code, -32022, JSON.stringify(refused));
+    assert.deepEqual(refused.error.data, { supported: MCP_SUPPORTED, requested: "2026-07-28" });
+    for (const l of lines) assert.doesNotThrow(() => JSON.parse(l), l);
+  });
+  // The starter's .mcp.json names it mm-scene; a folder whose .mcp.json still says motionmagic-scene starts the same server.
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(sdk, "starter", ".mcp.json"), "utf8")).mcpServers), ["mm-scene"]);
+  const old = { mcpServers: { "motionmagic-scene": { command: process.execPath, args: [join(sdk, "mcp", "server.mjs")] } } }.mcpServers["motionmagic-scene"];
+  await mcpSession(async (call) => {
+    assert.equal((await call("initialize", { protocolVersion: "2025-06-18" })).result.serverInfo.name, "mm-scene");
+    assert.ok((await call("tools/list")).result.tools.length);
+  }, old);
+});
+
+await test("the MCP server's tools: titles, annotations, closed schemas the validator knows", async () => {
+  const { validate } = await import("../lib/jsonschema.mjs");
+  await mcpSession(async (call) => {
+    await call("initialize", { protocolVersion: "2025-11-25" });
+    const tools = (await call("tools/list")).result.tools;
+    // The scaffold's allowlist comes from this set, so it is exactly these five.
+    assert.deepEqual(tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort(), MCP_READ_ONLY);
+    for (const t of tools) {
+      assert.ok(t.title && t.title === t.annotations.title, t.name);
+      assert.equal(t.annotations.openWorldHint, false, t.name);
+      if (!t.annotations.readOnlyHint) assert.equal(t.annotations.destructiveHint, false, t.name);
+      assert.equal(t.inputSchema.additionalProperties, false, t.name);
+      assert.doesNotThrow(() => validate(t.inputSchema, {}), t.name);
+    }
+    assert.equal(tools.find((t) => t.name === "scene_new").annotations.idempotentHint, false);
+  });
+  // An unknown keyword throws, naming who validates.
+  assert.throws(() => validate({ type: "object", propertyNames: {} }, {}, { name: "tester" }), /keyword "propertyNames" isn't one tester knows/);
+  assert.throws(() => validate({ nope: 1 }, {}), /isn't one jsonschema\.mjs knows/);
+});
+
+await test("the MCP server refuses a bad argument by name and says what the tool takes", async () => {
+  await mcpSession(async (call) => {
+    await call("initialize", { protocolVersion: "2025-11-25" });
+    const tool = async (name, args) => (await call("tools/call", { name, arguments: args })).result;
+    const time = await tool("scene_still", { time: 5 });
+    assert.equal(time.isError, true, JSON.stringify(time));
+    assert.match(time.content[0].text, /^scene_still: "time" isn't an argument it takes\.\nIt takes: dir, times \(a list of at most 4\)/);
+    for (const [name, args, said] of [
+      ["scene_still", { times: [1, 2, 3, 4, 5] }, /times must hold at most 4 items/],
+      ["scene_still", { times: ["5"] }, /times\/0 must be number/],
+      ["scene_still", { width: 10 }, /width must be at least 320/],
+      ["scene_still", { width: 5000 }, /width must be at most 3840/],
+      ["scene_still", { params: { a: "high" } }, /params\/a must be number/],
+      ["scene_preview", { port: 80 }, /port must be at least 1024/],
+      ["scene_check", { only: ["x7"] }, /only\/0 doesn't match/],
+      ["scene_new", {}, /"id" is required/],
+      ["scene_contract", { dir: "." }, /"dir" isn't an argument it takes\.\nIt takes no arguments\./],
+    ]) {
+      const r = await tool(name, args);
+      assert.equal(r.isError, true, `${name} ${JSON.stringify(args)}: ${JSON.stringify(r)}`);
+      assert.match(r.content[0].text, said, `${name} ${JSON.stringify(args)}`);
+    }
+    // An unknown tool, or arguments that aren't an object, stay protocol errors.
+    assert.equal((await call("tools/call", { name: "scene_nope", arguments: {} })).error?.code, -32602);
+    assert.equal((await call("tools/call", { name: "scene_still", arguments: [5] })).error?.code, -32602);
+    // A folder with no scene: the tool couldn't do its job.
+    const empty = join(tmp, "mcp-no-scene");
+    mkdirSync(empty, { recursive: true });
+    assert.equal((await tool("scene_check", { dir: empty, draw: false })).isError, true);
+    assert.equal((await tool("scene_check", { dir: join(tmp, "mcp-not-there"), draw: false })).isError, true);
+  });
+});
+
+await test("the MCP server writes every reply whole before it exits when stdin closes", async () => {
+  // Three contracts are far past a pipe's 65,536 bytes; stdin closes at once, while they are still being read.
+  const { TOOLS } = await import("../mcp/tools.mjs");
+  const contract = TOOLS.find((t) => t.name === "scene_contract").run().content[0].text;
+  assert.ok(3 * Buffer.byteLength(contract) > 65536, String(contract.length));
+  const call = (id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "scene_contract", arguments: {} } });
+  const r = spawnSync(process.execPath, [join(sdk, "mcp", "server.mjs")], {
+    input: [{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }, call(2), call(3), call(4)].map((m) => JSON.stringify(m) + "\n").join(""),
+    encoding: "utf8", timeout: 30000, maxBuffer: 1 << 26,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const answers = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(answers.map((m) => m.id).sort(), [1, 2, 3, 4]);
+  for (const id of [2, 3, 4]) assert.equal(answers.find((m) => m.id === id).result.content[0].text, contract);
+});
+
+await test("the MCP lane runs drawing jobs one at a time, first in first out, and drops a canceled waiter", async () => {
+  const { makeLane, Canceled } = await import("../mcp/lane.mjs");
+  const lane = makeLane();
+  const order = [], places = { b: [], c: [], d: [] };
+  let release;
+  const first = lane.run(() => new Promise((ok) => { order.push("a"); release = ok; }), { label: "scene_check" });
+  const b = lane.run(() => { order.push("b"); }, { label: "scene_still", onPlace: (n, running) => places.b.push(`${n} ${running}`) });
+  const ac = new AbortController();
+  const c = lane.run(() => { order.push("c"); }, { signal: ac.signal, onPlace: (n) => places.c.push(n) });
+  const d = lane.run(() => { order.push("d"); }, { onPlace: (n) => places.d.push(n) });
+  assert.equal(lane.size, 4);
+  ac.abort();
+  await assert.rejects(c, Canceled);
+  assert.deepEqual(places, { b: ["1 scene_check"], c: [2], d: [3, 2] }, "each waiter hears its place once, and again when it moves up");
+  release();
+  await Promise.all([first, b, d]);
+  assert.deepEqual(order, ["a", "b", "d"]);
+  assert.equal(lane.size, 0);
+  // Aborted before it queues: refused at once. clear() drops every waiter.
+  await assert.rejects(lane.run(() => {}, { signal: AbortSignal.abort() }), Canceled);
+  let go;
+  const busy = lane.run(() => new Promise((ok) => { go = ok; }));
+  const dropped = lane.run(() => order.push("never"));
+  lane.clear();
+  await assert.rejects(dropped, Canceled);
+  go();
+  await busy;
+  assert.ok(!order.includes("never"));
+});
+
+await test("the MCP server's instructions are static: no keychain query at session start", () => {
+  const src = readFileSync(join(sdk, "mcp", "tools.mjs"), "utf8");
+  const body = src.slice(src.indexOf("export function instructions()"), src.indexOf("\n}\n", src.indexOf("export function instructions()")));
+  assert.ok(body.length > 100);
+  assert.doesNotMatch(body, /devKeyStatus|devKeyLine|process\.cwd/);
+});
+
+/** A copy of the starter for the MCP folder tests. */
+function mcpScene(name) {
+  const dir = join(tmp, name);
+  cpSync(join(sdk, "starter"), dir, { recursive: true });
+  return dir;
+}
+
+await test("the MCP server takes its folder from the client's roots, else its cwd, and names it", async () => {
+  const scene = mcpScene("mcp-roots"), other = mcpScene("mcp-roots-other");
+  const check = (call) => call("tools/call", { name: "scene_check", arguments: { draw: false } });
+  // (a) Started in /, the client declares roots and answers with the scene's folder (after a folder that isn't one).
+  let roots = [`file://${tmp}`, pathToFileURL(scene).href];
+  const asked = [];
+  await mcpSession(async (call, lines, { note }) => {
+    await call("initialize", { protocolVersion: "2025-11-25", capabilities: { roots: { listChanged: true } } });
+    note("notifications/initialized");
+    let r = (await check(call)).result;
+    assert.notEqual(r.isError, true, JSON.stringify(r));
+    assert.match(r.content[0].text, new RegExp(`\\nFolder: ${scene.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(from the client's root\\)$`));
+    assert.equal(JSON.parse(r.content[1].text).folder, scene);
+    // (d) The roots change: the base moves.
+    roots = [pathToFileURL(other).href];
+    note("notifications/roots/list_changed");
+    r = (await check(call)).result;
+    assert.match(r.content[0].text, new RegExp(`Folder: ${other.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(from the client's root\\)`));
+    assert.equal(asked.length, 2);
+    // The server's own requests carry ids of their own.
+    assert.ok(asked.every((id) => /^mm-\d+$/.test(id)), asked.join());
+  }, { cwd: "/", respond: (m) => { if (m.method === "roots/list") { asked.push(m.id); return { roots: roots.map((uri) => ({ uri })) }; } } });
+  // (b) Roots declared, never answered: the cwd after 2 s.
+  await mcpSession(async (call, lines, { note }) => {
+    await call("initialize", { protocolVersion: "2025-11-25", capabilities: { roots: {} } });
+    note("notifications/initialized");
+    const t0 = Date.now();
+    const r = (await check(call)).result;
+    assert.ok(Date.now() - t0 >= 1900, `waited ${Date.now() - t0} ms for roots/list`);
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, /^no scene\.js in \/\nFolder: \/ \(from the server's folder\)$/);
+  }, { cwd: "/" });
+  // (c) No roots capability: no roots/list at all, and the cwd at once.
+  await mcpSession(async (call, lines, { note }) => {
+    await call("initialize", { protocolVersion: "2025-11-25", capabilities: {} });
+    note("notifications/initialized");
+    const r = (await check(call)).result;
+    assert.notEqual(r.isError, true, JSON.stringify(r));
+    assert.match(r.content[0].text, /\(from the server's folder\)$/);
+    assert.ok(!lines.some((l) => l.includes("roots/list")), "no roots/list sent");
+  }, { cwd: scene });
+});
+
+await test("the MCP server, started in /, acts on an absolute dir and names it in every folder tool", async () => {
+  const scene = mcpScene("mcp-abs");
+  await mcpSession(async (call) => {
+    await call("initialize", { protocolVersion: "2025-11-25" });
+    const port = await new Promise((ok) => { const s = createServer().listen(0, () => { const p = s.address().port; s.close(() => ok(p)); }); });
+    const tools = [["scene_check", { draw: false }], ...(metalToolsProblem() ? [] : [["scene_metal", {}]]), ["scene_dev_key", {}], ["scene_preview", { port }]];
+    for (const [name, args] of tools) {
+      const r = (await call("tools/call", { name, arguments: { dir: scene, ...args } })).result;
+      assert.notEqual(r.isError, true, `${name}: ${JSON.stringify(r)}`);
+      assert.ok(r.content[0].text.endsWith(`\nFolder: ${scene} (from the dir argument)`), `${name}: ${r.content[0].text.slice(-300)}`);
+    }
+    if (!metalToolsProblem()) assert.ok(existsSync(join(scene, "metal", "starter-scene.metal")), "scene_metal wrote into dir");
+    // A missing folder is named in full.
+    const r = (await call("tools/call", { name: "scene_check", arguments: { dir: "nope", draw: false } })).result;
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, /^no scene folder at \/nope\nFolder: \/nope \(from the dir argument\)$/);
+  }, { cwd: "/" });
+});
+
 await test("Metal matches the app's converter", () => {
   if (metalToolsProblem()) skip(metalToolsProblem());
-  const repoSmoke = join(sdk, "..", "web", "scenes", "metal", "smoke.json");
-  const s = loadSceneFile(join(sdk, "vendor", "reference-smoke.js"));
+  const s = loadSceneFile(referencePath());
   const m = toMetal(s.registered[0], host);
   assert.ok(!m.error, m.error);
-  if (existsSync(repoSmoke) && readFileSync(join(sdk, "vendor", "reference-smoke.js"), "utf8") === readFileSync(join(sdk, "..", "web", "scenes", "smoke.js"), "utf8"))
-    assert.equal(m.layout.fragHash, JSON.parse(readFileSync(repoSmoke, "utf8")).fragHash, "fragHash differs from tools/scenes-to-metal.mjs");
+});
+
+await test("the yardstick draws no built-in scene", () => {
+  // The reference is an art-free shader of its own id, crediting the simplex noise it carries; in the repo, its noise is
+  // the old yardstick's, byte for byte, so the workload is the one the budgets were set with.
+  const text = readFileSync(referencePath(), "utf8");
+  const def = loadSceneFile(referencePath()).registered[0];
+  assert.equal(def.id, "yardstick");
+  assert.ok(!BUILT_IN_IDS.includes(def.id), "the yardstick takes a built-in scene's id");
+  assert.match(text, /webgl-noise/);
+  assert.match(text, /vendor\/LICENSES\/webgl-noise\.txt/);
+  assert.ok(existsSync(join(sdk, "vendor", "LICENSES", "webgl-noise.txt")));
+  const old = join(sdk, "test", "reference-smoke.js");
+  if (!existsSync(old)) skip(OUTSIDE);
+  const noise = (t) => t.slice(t.indexOf("vec4 mod289(vec4 x)"), t.indexOf("}", t.indexOf("float snoise(vec4 v)")) + 1);
+  const [a, b] = [noise(text), noise(readFileSync(old, "utf8"))];
+  assert.ok(a.length > 1000 && a.includes("return 49.0 *"), "the noise section is found");
+  assert.equal(a, b, "the yardstick's noise differs from the old one's");
 });
 
 await test("the Metal converter comes with the SDK, pinned and hash-checked", () => {
@@ -1828,6 +2609,111 @@ await test("the vetting standard: unique ids, limits for known checks", () => {
   assert.equal(idOf("E7 flashes 5 times a second"), "E7");
   assert.equal(idOf("M10 x"), "M10");
   assert.equal(idOf("scene.js: no id"), null);
+  // Every check explains itself: description, limits with units, remedy (one source for the CLI, the docs and tools).
+  assert.equal(STANDARD.length, 32);
+  const borrowed = { M7: "E7", M8: "E3" }; // they give those checks' limits again
+  const ticketId = /\b(mm|pw|vms|cc2|stu|pod)-\d{4}\b|\bportal-\d+\b|\bPR #\d+/i; // as the export refuses them
+  for (const c of STANDARD) {
+    assert.ok(typeof c.description === "string" && c.description.length > 0, `${c.id}: no description`);
+    assert.ok(Array.isArray(c.limits), `${c.id}: no limits array`);
+    assert.ok(typeof c.remedy === "string" && c.remedy.length > 0, `${c.id}: no remedy`);
+    assert.ok(c.description.length <= 1200, `${c.id}: description over 1,200 characters`);
+    assert.ok(c.remedy.length <= 400, `${c.id}: remedy over 400 characters`);
+    assert.ok(JSON.stringify(explain(c.id)).length <= 1800, `${c.id}: explanation over 1,800 characters`);
+    assert.ok(c.provisional === undefined || c.provisional === true, `${c.id}: provisional is true or absent`);
+    for (const text of [c.description, c.remedy]) {
+      assert.ok(!/\bJosh\b/.test(text), `${c.id}: names the owner`);
+      assert.ok(!ticketId.test(text), `${c.id}: names a ticket`);
+    }
+    const src = borrowed[c.id] ?? c.id;
+    const own = { ...LIMITS[src], ...LIMITS[`${src}cost`] };
+    for (const [k, v] of Object.entries(own)) {
+      const l = c.limits.find((x) => x.key === k);
+      assert.ok(l, `${c.id}: LIMITS key ${k} isn't in its limits`);
+      assert.equal(l.value, v, `${c.id}.${k}`);
+      assert.ok(l.unit && l.meaning, `${c.id}.${k}: unit and meaning`);
+    }
+    for (const l of c.limits) assert.ok(l.key in own, `${c.id}: limit ${l.key} isn't in LIMITS`);
+  }
+  for (const id of ["H1", "H2", "H3", "H4", "H5"]) assert.equal(STANDARD.find((c) => c.id === id).provisional, true, id);
+  assert.deepEqual(explain("e7"), explain("E7"));
+  assert.equal(explain("X9"), null);
+  assert.equal(explain("E7").rerun, "mm-scene check --only E7");
+  assert.equal(explain("A4").rerun, "mm-scene bench");
+  assert.equal(explain("H3").rerun, null);
+});
+
+await test("E14 provenance: signs of ported code, each family once, with its first line", () => {
+  const own = { license: "LicenseRef-MotionMagic-Contributor-1.0" };
+  const e14 = explain("e14");
+  assert.equal(e14.listingOnly, true);
+  assert.ok(e14.description && e14.remedy.includes("CC BY-NC-SA 3.0"));
+  assert.ok(standardTable().includes("| E14 | Provenance (with --listing) |"));
+  assert.deepEqual(provenanceSigns(readFileSync(join(sdk, "starter", "scene.js"), "utf8"), own), []);
+  assert.deepEqual(provenanceSigns("x\nvoid mainImage( out vec4 c, in vec2 p ) { c = vec4(iTime); }\niResolution; iMouse;", own),
+    [{ sign: "Shadertoy names mainImage, iTime", line: 2 }]);
+  assert.deepEqual(provenanceSigns("a\nb\n// from https://www.ShaderToy.com/view/abc", own), [{ sign: "a shader-site address (shadertoy.com)", line: 3 }]);
+  assert.deepEqual(provenanceSigns("// twigl.app\n// neort.io", own), [{ sign: "a shader-site address (twigl.app)", line: 1 }]);
+  assert.deepEqual(provenanceSigns("// Creative Commons Attribution\n// cc-by-nc-sa", own), [{ sign: 'a Creative Commons license ("Creative Commons")', line: 1 }]);
+  assert.deepEqual(provenanceSigns("// MIT\n/* License: MIT */", own), [{ sign: 'a License line "MIT"', line: 2 }]);
+  assert.deepEqual(provenanceSigns("// SPDX-License-Identifier: LicenseRef-MotionMagic-Contributor-1.0", own), []);
+  assert.deepEqual(provenanceSigns(" * Licence: licenseref-motionmagic-contributor-1.0", own), []);
+  // Not Shadertoy's names: iTimer, myiTime, mainImageX without a call.
+  assert.deepEqual(provenanceSigns("let iTimer = 1, myiTime = 2; const mainImageX = 3;", own), []);
+  const all = provenanceSigns("// License: CC BY-NC-SA 3.0\n// shadertoy.com\nfloat t = iTime;", own);
+  assert.deepEqual(all.map((x) => x.line), [1, 1, 2, 3]);
+  assert.deepEqual(provenanceSigns(null, own), []);
+});
+
+await test("E14 provenance: --listing warns on a ported scene.js, never errors; a plain check never names it", async () => {
+  const dir = join(tmp, "ported-scene");
+  cpSync(join(sdk, "starter"), dir, { recursive: true });
+  const js = join(dir, "scene.js");
+  writeFileSync(js, `// Ported from a mainImage(fragCoord) shader driven by iTime\n${readFileSync(js, "utf8")}`);
+  const opts = { quick: true, metal: false, draw: false };
+  const listed = await runCheck(dir, { ...opts, listing: true });
+  has(listed.warnings, /^E14 scene\.js: looks ported \(Shadertoy names mainImage, iTime at line 1\): .*See mm-scene standard E14$/);
+  assert.ok(!listed.errors.some((e) => e.startsWith("E14")), listed.errors.join("\n"));
+  assert.equal(listed.checks.E14, "warn");
+  const plain = await runCheck(dir, opts);
+  assert.ok(![...plain.errors, ...plain.warnings, ...plain.info].some((m) => m.startsWith("E14")));
+  assert.ok(!("E14" in plain.checks));
+  const starter = await runCheck(join(sdk, "starter"), { ...opts, listing: true });
+  assert.ok(![...starter.errors, ...starter.warnings].some((m) => m.startsWith("E14")));
+  assert.equal(starter.checks.E14, "pass");
+});
+
+await test("the standards tables in docs/standard.md are generated from lib/standard.mjs", () => {
+  const doc = readFileSync(join(sdk, "docs", "standard.md"), "utf8");
+  const m = /<!-- standard:start -->\n([\s\S]*?)<!-- standard:end -->/.exec(doc);
+  assert.ok(m, "no standard:start/end block in docs/standard.md");
+  // The entry page names every check.
+  const entry = readFileSync(join(sdk, "docs", "scene-api.md"), "utf8");
+  for (const s of STANDARD) assert.match(entry, new RegExp(`\\b${s.id}\\b`), s.id);
+  assert.equal(m[1], standardTable(), "the standards tables differ from lib/standard.mjs: run npm run vendor in sdk/");
+});
+
+await test("mm-scene standard: the list, one check explained, --json, usage errors", () => {
+  const run = (...args) => spawnSync(process.execPath, [cli, "standard", ...args], { encoding: "utf8" });
+  const list = run();
+  assert.equal(list.status, 0, list.stderr);
+  const lines = list.stdout.split("\n").filter((l) => l.trim());
+  assert.equal(lines.length, 32);
+  lines.forEach((l, i) => assert.ok(l.startsWith(STANDARD[i].id.padEnd(4) + " "), l));
+  const e7 = run("E7");
+  assert.equal(e7.status, 0, e7.stderr);
+  for (const s of ["WCAG 2.3.1", "3 flashes a second", "2 flashes a second", "Fix:", "mm-scene check --only E7"]) assert.ok(e7.stdout.includes(s), s);
+  assert.ok(run("H4").stdout.includes("provisional"));
+  const j = run("e7", "--json");
+  assert.equal(j.status, 0, j.stderr);
+  const o = JSON.parse(j.stdout);
+  assert.equal(o.id, "E7");
+  assert.ok(o.description && Array.isArray(o.limits) && o.remedy);
+  const all = run("--json");
+  assert.equal(JSON.parse(all.stdout).length, 32);
+  assert.equal(run("Z1").status, 2);
+  assert.equal(run("E7", "E8").status, 2);
+  assert.equal(run("--bogus").status, 2);
 });
 
 await test("every message leads with its check id", () => {
@@ -2008,7 +2894,7 @@ await test("flash safety: whole-field strobe fails, a small blink passes by area
   assert.equal(MMFlash.analyse(frames((x, y) => x === 40 && y === 10), fps, gw, gh).worstPerSecond, 0);
 });
 
-await test("flash safety, red: a change counts only when either end is saturated red, as WCAG and the studio read it (mm-2348)", () => {
+await test("flash safety, red: a change counts only when either end is saturated red, as WCAG and the studio read it", () => {
   const gw = 96, gh = 27, fps = 60, P = gw * gh;
   // The whole field switches between two colors `hz` times a second for 4 s; `withSat` false drops the flag.
   const field = (a, b, hz, withSat = true) => Array.from({ length: fps * 4 }, (_, i) => {
@@ -2040,13 +2926,13 @@ await test("flash safety, red: a change counts only when either end is saturated
   assert.equal(noSat.redPerSecond, strobe.redPerSecond, "no sat: a real strobe reads the same");
 });
 
-await test("flash grid: MMFlash.gridSize is the app's FrameDigest.gridSize (mm-1855)", () => {
+await test("flash grid: MMFlash.gridSize is the app's FrameDigest.gridSize", () => {
   // The same table is pinned in mac/Tests/RenderChecks.swift, so a change on either side breaks a test.
   const table = [[320, 90, 96, 27], [1920, 1080, 48, 27], [3840, 2160, 48, 27], [224, 126, 48, 27], [3840, 1080, 96, 27], [64, 18, 64, 18], [100, 10, 96, 10]];
   for (const [w, h, gw, gh] of table) assert.deepEqual(MMFlash.gridSize(w, h), [gw, gh], `${w}x${h}`);
 });
 
-await test("flash field by aspect: a thin blinking bar passes at 32:9 and fails at 16:9 (mm-1855)", () => {
+await test("flash field by aspect: a thin blinking bar passes at 32:9 and fails at 16:9", () => {
   // One grid column (1/27 of the height at either aspect) blinking 5 times a second, the whole height: an eighth of a
   // 32:9 field (8 columns), a quarter of a 16:9 one (4 columns). The field is a fraction of the frame, so the same
   // flash covers twice as much of it at 16:9.
@@ -2065,49 +2951,6 @@ await test("flash field by aspect: a thin blinking bar passes at 32:9 and fails 
 await test("formatReport shows the 16:9 readings", () => {
   const text = formatReport({ id: "x", ok: true, errors: [], warnings: [], info: [], metrics: { flashes_silence: 0, flashes16_silence: 2.5, flashes16Theme_silence: "dusk", redFlashes16_silence: 1 } });
   assert.match(text, /flashes\/s 16:9 \(dusk\) 2\.5, red 1/);
-});
-
-await test("vetted: a 16:9 or theme flash the app gate has ticketed warns, naming the ticket; others stay errors (mm-1855)", async () => {
-  if (!existsSync(new URL("./vetted.mjs", import.meta.url))) skip(OUTSIDE);
-  const { applyGateTickets } = await import("./vetted.mjs");
-  const record = { rows: { "smoke-ember-1080": { scene: "smoke", theme: "ember" } }, tickets: { "smoke-ember-1080": "mm-3966" } };
-  const report = () => ({ ok: false, warnings: [], checks: { E7: "fail" }, errors: [
-    'E7 theme "ember", 16:9: 3.5 saturated red flashes a second (WCAG limit 3)',
-    'E7 theme "dusk", 16:9: 4 saturated red flashes a second (WCAG limit 3)',
-    "E7 4 saturated red flashes a second (WCAG limit 3)",
-  ] });
-  const r = applyGateTickets(report(), "smoke", record);
-  assert.deepEqual(r.errors.map((e) => e.slice(0, 18)), ['E7 theme "dusk", 1', "E7 4 saturated red"]);
-  has(r.warnings, /^E7 theme "ember", 16:9: .*\[ticketed in release\/flash-gate.json: mm-3966\]/);
-  assert.equal(r.ok, false);
-  // Only the ticketed one: ok, and E7 warns.
-  const one = applyGateTickets({ ok: false, warnings: [], checks: { E7: "fail" }, errors: [report().errors[0]] }, "smoke", record);
-  assert.equal(one.ok, true);
-  assert.equal(one.checks.E7, "warn");
-  // With no record, nothing is waived.
-  assert.equal(applyGateTickets(report(), "smoke", null).errors.length, 3);
-});
-
-await test("vetted: an accepted check warns, naming its ticket and follow-up; others stay errors (mm-9344)", async () => {
-  if (!existsSync(new URL("./vetted.mjs", import.meta.url))) skip(OUTSIDE);
-  const { applyAccepted, ACCEPTED } = await import("./vetted.mjs");
-  // Nothing is accepted now: Warp's M3 came out with mm-2088.
-  assert.deepEqual(ACCEPTED, {});
-  const accepted = { warp: { M3: { ticket: "mm-9344", follow: "mm-2088", by: "Josh", at: "2026-11-10" } } };
-  const report = () => ({ ok: false, warnings: [], checks: { M3: "fail", M5: "fail" }, errors: [
-    "M3 0.1 s after sound starts the picture has hardly answered (5% of its detail, at least 15%)",
-    "M5 music at -40 dBFS barely moves it (1.7% of its detail, at least 2%)",
-  ] });
-  const r = applyAccepted(report(), "warp", accepted);
-  assert.deepEqual(r.errors.map((e) => e.slice(0, 2)), ["M5"]);
-  has(r.warnings, /^M3 .*\[accepted by Josh 2026-11-10 on mm-9344; mm-2088 removes it\]/);
-  assert.equal(r.checks.M3, "warn");
-  assert.equal(r.ok, false);
-  const only = applyAccepted({ ok: false, warnings: [], checks: { M3: "fail" }, errors: [report().errors[0]] }, "warp", accepted);
-  assert.equal(only.ok, true);
-  // Another scene's M3 stays an error, and with the real (empty) map so does Warp's.
-  assert.equal(applyAccepted(report(), "scope", accepted).errors.length, 2);
-  assert.equal(applyAccepted(report(), "warp").errors.length, 2);
 });
 
 await test("bench limits by type", () => {
@@ -2212,7 +3055,7 @@ await test("the looks the app's bench is checked against are the SDK's (test/fix
 
 await test("bench matches timings to the scene timed, not just to its id", () => {
   // Chromium's results: the reference first, then one per file, each matched by its place and file.
-  const ref = { id: "smoke", file: referencePath(), defaults: {} };
+  const ref = { id: "yardstick", file: referencePath(), defaults: {} };
   const pkg = { sceneFile: join(tmp, "pkg", "scene.js"), manifest: { id: "smoke" } };
   const own = { id: "smoke", file: pkg.sceneFile, defaults: {} };
   let m = matchResults([pkg], [ref, own]);
@@ -2296,8 +3139,11 @@ await test("what a scene or bundle says reaches the terminal and the MCP server 
   // The MCP server's results.
   await withMcp(async (call) => {
     const r = await call("scene_check", { dir, draw: false });
-    assert.equal(r.isError, true, JSON.stringify(r));
+    // A scene with errors is a check that did its job: isError false, FAIL first, ok false in the JSON.
+    assert.equal(r.isError, false, JSON.stringify(r));
+    assert.match(r.content[0].text, /^FAIL: \d+ errors?, /);
     for (const c of r.content) assert.ok(!RAW.test(c.text), JSON.stringify(c.text));
+    assert.equal(JSON.parse(r.content[1].text).ok, false);
     assert.ok(JSON.parse(r.content[1].text).errors.some((e) => e.includes(evil)));
   });
 });
@@ -2421,7 +3267,8 @@ await test("a package's files are read only as files in its folder: never a FIFO
     has((await runCheck(join(tmp, "fifo-js"), { draw: false })).errors, /^E1 scene.js can't be read: it isn't a file$/);
     await withMcp(async (call) => {
       const r = await call("scene_check", { dir: join(tmp, "fifo-json"), draw: false });
-      assert.equal(r.isError, true, JSON.stringify(r));
+      assert.equal(r.isError, false, JSON.stringify(r));
+      assert.equal(JSON.parse(r.content[1].text).ok, false);
       assert.match(r.content[0].text, /E1 scene.json can't be read: it isn't a file/);
     });
   }
@@ -2460,7 +3307,180 @@ await test("a package's files are read only as files in its folder: never a FIFO
   assert.throws(() => readRegular(outside, 4), (e) => e.size === 9 && /larger than/.test(e.message));
 });
 
+// The full bench a marketplace submission carries.
+const fullRuns = ({ scene = 0.5, yard = 1, extra = {} } = {}) => Object.fromEntries(FULL_SIZES.map((size) => {
+  const px = size.split("x").map(Number).reduce((a, b) => a * b) / (3840 * 1080);
+  const rows = (k) => ({ "1": { median: +(k * px).toFixed(3), p95: +(k * px * 1.1).toFixed(3) }, "0.5": { median: +(k * px * 0.3).toFixed(3), p95: +(k * px * 0.33).toFixed(3) }, "0.25": { median: +(k * px * 0.1).toFixed(3), p95: +(k * px * 0.11).toFixed(3) } });
+  return [size, { yardstick: { id: "yardstick", defaults: rows(yard) }, scene: { id: "test-scene", defaults: rows(scene), extreme: rows(scene * (extra[size] ?? 1.4)), extremeLook: "sliders max" } }];
+}));
+const benchFiles = () => ({ "scene.js": Buffer.from("// a scene"), "scene.def.json": Buffer.from("{}"), "metal/test-scene.metal": Buffer.from("// msl"), "metal/test-scene.json": Buffer.from("{}") });
+const aBench = (over = {}) => benchFile({ sdk: "0.1.0", app: "0.9.0", mac: { model: "Mac17,6", chip: "Apple M5 Max", gpu_cores: 40, memory_gb: 64, macos: "27.2" },
+  id: "test-scene", type: "ambient", filesSha256: drawnFilesSha256(benchFiles()), date: new Date("2026-11-12T00:00:00Z"), runs: fullRuns(), ...over });
+const NOW = new Date("2026-11-13T00:00:00Z");
+
+await test("bench --full: every size, Detail and look, each with its ratio to the yardstick", () => {
+  const b = aBench();
+  assert.equal(b.format, BENCH_FORMAT);
+  assert.equal(b.engine, "app");
+  assert.equal(b.cases.length, FULL_SIZES.length * FULL_DETAILS.length * FULL_LOOKS.length);
+  for (const c of b.cases) {
+    assert.equal(c.frames, FULL_FRAMES);
+    assert.ok(Math.abs(c.ratio - c.median_ms / c.yardstick_median_ms) < 1e-3, `${c.size} ${c.detail} ${c.look}`);
+  }
+  assert.deepEqual(benchProblems(b, { filesSha256: drawnFilesSha256(benchFiles()), id: "test-scene", type: "ambient", now: NOW }), []);
+  // A case not timed is no full bench.
+  const runs = fullRuns();
+  runs["7680x4320"].scene.extreme["0.25"] = { error: "the GPU gave up: hang" };
+  assert.throws(() => aBench({ runs }), /7680x4320 Detail 0.25 at its most extreme look: the GPU gave up/);
+  // The 3840x1080 cases read back as the app's line, for judge.
+  const { r, smoke } = judgeShape(b);
+  assert.equal(r.defaults["1"].median, 0.5);
+  assert.equal(smoke.defaults["1"].median, 1);
+});
+
+await test("pack --listing: a bench that isn't a valid full bench is refused, in the maker's words", () => {
+  const sha = drawnFilesSha256(benchFiles());
+  const opts = { filesSha256: sha, id: "test-scene", type: "ambient", now: NOW };
+  const why = (b, o = opts) => benchProblems(b, o);
+  has(why(null), /isn't a bench/);
+  has(why({ ...aBench(), format: "x" }), /not motionmagic\.bench\/1/);
+  has(why({ ...aBench(), engine: "browser" }), new RegExp(`timed in Chromium; .*Motion Magic Desktop \\(the free download works: ${DOWNLOAD_URL.replace(/[.]/g, "\\.")}\\)`));
+  has(why(aBench(), { ...opts, filesSha256: "0".repeat(64) }), /scene\.js changed since the bench/);
+  has(why(aBench(), { ...opts, id: "other" }), /is for "test-scene", not "other"/);
+  has(why(aBench(), { ...opts, now: new Date(Date.parse("2026-11-12T00:00:00Z") + (MAX_AGE_DAYS + 1) * 864e5) }), /31 days old; a bench counts for 30 days/);
+  has(why({ ...aBench(), sdk: "0.0.9" }), /from SDK 0\.0\.9; the marketplace takes benches from SDK 0\.1\.0 on/);
+  has(why({ ...aBench(), cases: aBench().cases.slice(1) }), /missing a case \(1920x1080 D1 defaults\)/);
+  has(why({ ...aBench(), cases: aBench().cases.map((c, i) => (i ? c : { ...c, ratio: c.ratio * 2 })) }), /a case that isn't a full bench's/);
+  has(why({ ...aBench(), cases: aBench().cases.map((c, i) => (i ? c : { ...c, frames: 10 })) }), /a case that isn't a full bench's/);
+  // Over the type's limits, as the vetting bench judges it (A4: the Ambient budget, 1× the reference).
+  has(why(aBench({ runs: fullRuns({ scene: 1.5 }) })), /over the ambient limits: A4 /);
+  // The drawn files decide; a README or listing text doesn't.
+  assert.equal(drawnFilesSha256({ ...benchFiles(), "README.md": Buffer.from("hi"), "scene.json": Buffer.from("{}") }), sha);
+  assert.ok(compareVersions("0.10.0", "0.9.1") > 0 && compareVersions("0.1.0", "0.1") === 0);
+});
+
+await test("intake: the maker's ratios against our reproduction, ±25% a case and ±15% on the median", () => {
+  const mine = aBench();
+  const ours = (k, only) => ({ ...mine, cases: mine.cases.map((c, i) => ({ ...c, ratio: +(c.ratio * (only === undefined || only === i ? k : 1)).toFixed(4) })) });
+  assert.equal(compareBench(mine, null).verdict, "pending");
+  assert.equal(compareBench(mine, null).words, "held: baseline pending reproduction");
+  const same = compareBench(mine, ours(1.1));
+  assert.equal(same.verdict, "reproduced", same.words);
+  const one = compareBench(mine, ours(2, 3));
+  assert.equal(one.verdict, "held");
+  assert.match(one.words, /^held: baseline didn't reproduce \(1 case over ±25%\)$/);
+  assert.equal(one.cases[3].reproduced, +(mine.cases[3].ratio * 2).toFixed(4));
+  const drift = compareBench(mine, ours(1.22));
+  assert.equal(drift.verdict, "held", "every case within 25% but the median over 15%");
+  assert.match(drift.words, /the median 18% over ±15%/);
+  const gap = compareBench(mine, { ...mine, cases: mine.cases.slice(1) });
+  assert.equal(gap.verdict, "held");
+});
+
+await test("bench --full without Motion Magic Desktop says where to get the free download", () => {
+  const dir = join(tmp, "full-bench-scene");
+  cpSync(join(sdk, "starter"), dir, { recursive: true });
+  const r = spawnSync(process.execPath, [join(sdk, "bin", "mm-scene.mjs"), "bench", "--full", dir, "--app", join(tmp, "no-such.app")], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(r.status, 1);
+  assert.ok(r.stderr.includes(DOWNLOAD_URL), r.stderr);
+  assert.ok(!existsSync(join(dir, "bench.json")));
+});
+
+await test("mm-scene's parser: values, repeats, positionals and one-line usage errors", () => {
+  const ok = (argv) => { const r = parseArgs(argv); assert.ok(!r.error, r.error); return r; };
+  assert.deepEqual(ok(["still", "--out", "x"]).values.get("out"), ["x"]);
+  assert.deepEqual(ok(["still", "--out=x"]).values.get("out"), ["x"]);
+  assert.deepEqual(ok(["verify", "f", "--key", "a=1", "--key", "b=2"]).values.get("key"), ["a=1", "b=2"]);
+  const b = ok(["check", "--builtin", "smoke"]);
+  assert.ok(b.switches.has("--builtin")); assert.deepEqual(b.positional, ["smoke"]);
+  assert.deepEqual(ok(["still", "--time", "-5"]).values.get("time"), ["-5"]);
+  assert.equal(ok(["dev-key", "new", "--yes"]).sub, "new");
+  for (const [argv, re] of [
+    [["check", "--json=1"], /--json takes no value/], [["still", "--out"], /--out needs a value/], [["still", "--out", "--json"], /--out needs a value/],
+    [["still", "--bogus", "1"], /unknown flag --bogus/], [["still", "-x"], /unknown flag -x/], [["nope"], /unknown command nope/],
+    [["dev-key", "nope"], /new\|wait\|renew/], [["dev-key", "wait", "--yes"], /dev-key wait: unknown flag --yes/], [["help", "nope"], /unknown command nope/],
+  ]) {
+    const r = parseArgs(argv);
+    assert.match(r.error ?? "", re, argv.join(" "));
+    assert.ok(!r.error.includes("\n"), `one line: ${r.error}`);
+  }
+  assert.deepEqual(parseArgs(["check", "--help"]), { help: true, cmd: "check" });
+  assert.deepEqual(parseArgs(["--version", "--json"]), { version: { json: true } });
+});
+
+await test("every flag lib/cli.mjs reads is declared in the command table, and every declared flag is read", () => {
+  const src = readFileSync(join(sdk, "lib", "cli.mjs"), "utf8");
+  const read = new Set([...src.matchAll(/flags\.has\("--([a-z-]+)"\)/g), ...src.matchAll(/opt\("([a-z-]+)"/g)].map((m) => m[1]));
+  read.add("key"); // parseKeys reads values.get("key")
+  const declared = new Set(Object.values(COMMANDS).flatMap((c) => [...Object.keys(c.flags), ...Object.values(c.subcommands ?? {}).flatMap(Object.keys)]));
+  for (const f of read) assert.ok(declared.has(f), `--${f} is read but no command declares it`);
+  for (const f of declared) assert.ok(read.has(f), `--${f} is declared but never read`);
+});
+
+await test("mm-scene help covers every command and flag in the table; help <command> prints only its lines", () => {
+  const help = cliRun(["help"]);
+  assert.equal(help.status, 0);
+  for (const [name, c] of Object.entries(COMMANDS)) {
+    assert.ok(help.out.includes(`mm-scene ${name}`), name);
+    for (const f of [...Object.keys(c.flags), ...Object.values(c.subcommands ?? {}).flatMap(Object.keys)]) assert.ok(help.out.includes(`--${f}`), `${name} --${f}`);
+  }
+  assert.ok(help.out.includes("mm-scene --version"));
+  const still = cliRun(["help", "still"]);
+  assert.equal(still.status, 0);
+  assert.equal(still.out, helpText(API_VERSION, "still") + "\n");
+  assert.deepEqual(still.out.trim().split("\n").filter((l) => l.trim().startsWith("mm-scene ")), ["  mm-scene still [dir] [--out preview.png] [--theme id] [--time s] [--audio demo|test|fast|silence]"]);
+  assert.equal(cliRun(["check", "--help"]).status, 0);
+});
+
+await test("mm-scene refuses an unknown flag or command with one line and the usage code, and prints its version", () => {
+  const dir = join(tmp, "bogus-flag");
+  mkdirSync(dir, { recursive: true });
+  const r = spawnSync(process.execPath, [cli, "still", "--bogus", "1"], { encoding: "utf8", cwd: dir, timeout: 20000 });
+  assert.equal(r.status, EXIT_USAGE);
+  assert.equal(r.stdout, "");
+  assert.equal(r.stderr.trim().split("\n").length, 1);
+  assert.match(r.stderr, /--bogus/);
+  assert.deepEqual(readdirSync(dir), []);
+  const nope = cliRun(["nope"]);
+  assert.equal(nope.status, EXIT_USAGE);
+  assert.equal(nope.out.trim().split("\n").length, 1);
+  const v = cliRun(["--version"]);
+  assert.equal(v.status, 0);
+  assert.match(v.out, /^mm-scene 0\.2\.0 .*scene API 2, Node \d+/);
+  assert.equal(v.out.trim().split("\n").length, 1);
+  const j = JSON.parse(cliRun(["--version", "--json"]).out);
+  assert.deepEqual(Object.keys(j).sort(), ["name", "node", "package", "sceneApi", "version"]);
+  assert.equal(j.version, JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")).version);
+});
+
+await test("mm-scene's entry file loads on an old Node and tells it which Node it needs", () => {
+  const src = readFileSync(cli, "utf8");
+  assert.ok(src.split("\n").filter(Boolean).length <= 15, "at most 15 lines");
+  assert.doesNotMatch(src, /^\s*(import|export)\s/m);
+  assert.doesNotMatch(src, /\?\.|\?\?|^\s*await\b/m);
+  const min = Number(src.match(/var MIN_NODE = (\d+);/)[1]);
+  assert.equal(`>=${min}`, JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")).engines.node);
+  const said = [];
+  let code;
+  const proc = { versions: { node: "18.20.0" }, argv: [], exit: (c) => { code = c; throw new Error("exit"); } };
+  assert.throws(() => runInNewContext(src.replace(/^#!.*\n/, ""), { process: proc, console: { error: (...a) => said.push(a.join(" ")) } }), /exit/);
+  assert.equal(code, 1);
+  assert.equal(said.length, 1);
+  assert.match(said[0], /needs Node 22 or later, and this is Node 18\.20\.0/);
+});
+
+if (requireDraw && process.env.SKIP_DRAW) { console.log("FAIL MM_SDK_REQUIRE_DRAW=1 with SKIP_DRAW set: the drawing tests must run"); process.exitCode = 1; }
+inDraw = true;
 if (!process.env.SKIP_DRAW) {
+  await test("mm-scene browser --json names the browser that judges and its version", () => {
+    const r = spawnSync(process.execPath, [cli, "browser", "--json"], { encoding: "utf8", timeout: 120_000 });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const b = JSON.parse(r.stdout);
+    assert.match(b.judge.version, /^\d+\.\d+/);
+    assert.ok(b.judge.label && b.look.label);
+    assert.ok(!r.stdout.includes(homedir()), "no home path");
+  });
+
   await test("pack needs no Homebrew: the starter packs with only Node and the system on the PATH, in a fresh home", () => {
     // A standard account's PATH: Node's own folder and the system's, so no glslangValidator or spirv-cross.
     const path = [dirname(process.execPath), "/usr/bin", "/bin"].join(":");
@@ -2469,7 +3489,7 @@ if (!process.env.SKIP_DRAW) {
     mkdirSync(home, { recursive: true });
     const dir = join(tmp, "no-brew-starter");
     cpSync(join(sdk, "starter"), dir, { recursive: true });
-    const env = { PATH: path, HOME: home, TMPDIR: tmpdir(), PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? join(process.env.HOME, "Library", "Caches", "ms-playwright") };
+    const env = { PATH: path, HOME: home, TMPDIR: tmpdir(), PLAYWRIGHT_BROWSERS_PATH: cacheDir() };
     const r = spawnSync(process.execPath, [cli, "pack", dir, "--unsigned"], { encoding: "utf8", env, timeout: 600000 });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.ok(!/E2 metal: (needs|the SDK's Metal converter)/.test(r.stdout), r.stdout);
@@ -2485,6 +3505,9 @@ if (!process.env.SKIP_DRAW) {
   await test("new, check, pack and verify end to end", async () => {
     execFileSync(process.execPath, [cli, "new", "test-aurora", "--dir", tmp, "--type", "music"], { stdio: "pipe" });
     const dir = join(tmp, "test-aurora");
+    // The starter's LICENSE (0BSD) stays in the SDK: a new scene is the maker's; scene.json keeps its license.
+    assert.ok(!existsSync(join(dir, "LICENSE")), "mm-scene new copies no LICENSE");
+    assert.equal(JSON.parse(readFileSync(join(dir, "scene.json"), "utf8")).license, starterManifest().license);
     const r = await runCheck(dir, { quick: true });
     assert.ok(r.ok, r.errors.join("\n"));
     assert.equal(r.type, "Music ♪");
@@ -2542,7 +3565,7 @@ if (!process.env.SKIP_DRAW) {
     has((await runCheck(dir, { quick: true, metal: false })).errors, /flashes .* times a second/);
   });
 
-  // mm-1855: E7 and M7 read a 16:9 frame in every theme too. Each fixture flashes only where the 32:9 sieveme run can't see it.
+  // E7 and M7 read a 16:9 frame in every theme too. Each fixture flashes only where the 32:9 sieveme run can't see it.
   const flashOnly = async (src, man, only) => {
     const f = join(tmp, `${man.id}.js`);
     writeFileSync(f, src);
@@ -2657,7 +3680,99 @@ if (!process.env.SKIP_DRAW) {
     const r = await runCheck(dir, { quick: true, metal: false });
     has([...r.errors, ...r.warnings], /^E3 .*at 120 fps, the same moment differs/);
   });
+
+  await test("the MCP server's scene_check streams each phase, keeps the loop free, queues a second check and drops a canceled one", async () => {
+    const scene = mcpScene("mcp-progress");
+    await mcpSession(async (call, lines, { notes, note }) => {
+      await call("initialize", { protocolVersion: "2025-11-25" });
+      const check = (token) => call("tools/call", { name: "scene_check", arguments: { dir: scene, quick: true }, _meta: { progressToken: token } });
+      const a = check("a");
+      await until(() => progressOf(notes, "a").length, 60000);
+      const b = check("b"), c = check("c");
+      // The loop answers while the check draws.
+      const t0 = Date.now();
+      assert.deepEqual((await call("ping")).result, {});
+      assert.ok(Date.now() - t0 < 1000, `ping took ${Date.now() - t0} ms`);
+      // A canceled waiter leaves the lane with no answer; b keeps its place.
+      await until(() => progressOf(notes, "c").length, 5000);
+      note("notifications/cancelled", { requestId: c.id });
+      const [ra, rb] = await Promise.all([a, b]);
+      for (const r of [ra, rb]) assert.notEqual(r.result?.isError, true, JSON.stringify(r).slice(0, 500));
+      const pa = progressOf(notes, "a"), pb = progressOf(notes, "b");
+      const steps = new Set(pa.map(stepOf));
+      for (const s of ["load", "Metal convert", "start the browser", "reference", "still", "flashes", "frame rate", "cost"]) assert.ok(steps.has(s), `no "${s}" step in ${[...steps].join(", ")}`);
+      if (!metalToolsProblem() && process.platform === "darwin") assert.ok(steps.has("Metal compile"), [...steps].join(", "));
+      assert.deepEqual(pa.map((m) => m.params.progress), pa.map((_, i) => i + 1), "progress rises by one each time");
+      assert.ok(pa.every((m) => /^.+ \(\d+ s\)$/.test(m.params.message) && m.params.total === undefined));
+      // b waited behind a, and drew only once a had answered.
+      assert.equal(pb[0].params.message.replace(/ \(\d+ s\)$/, ""), "waiting: 1 ahead (scene_check)");
+      assert.ok(pb.find((m) => !stepOf(m).startsWith("waiting")).at >= ra.at, "b started before a answered");
+      // c: a waiting message, then nothing, and never an answer.
+      await sleep(1000);
+      assert.ok(!lines.some((l) => { try { return JSON.parse(l).id === c.id; } catch { return false; } }), "a canceled call got an answer");
+      assert.equal(progressOf(notes, "c")[0].params.message.replace(/ \(\d+ s\)$/, ""), "waiting: 2 ahead (scene_check)");
+    }, { timeout: 300000 });
+  });
+
+  await test("the MCP server cancels a running scene_check: no answer, and nothing it started is left", async () => {
+    const scene = mcpScene("mcp-cancel");
+    await mcpSession(async (call, lines, { notes, note, mcp }) => {
+      await call("initialize", { protocolVersion: "2025-11-25" });
+      const run = call("tools/call", { name: "scene_check", arguments: { dir: scene }, _meta: { progressToken: "x" } });
+      assert.ok(await until(() => progressOf(notes, "x").some((m) => stepOf(m) === "still"), 120000), "no drawing step");
+      const tree = processTree(mcp.pid);
+      assert.ok(tree.length >= 2, `the check's tree: ${tree.join(" ")}`);
+      note("notifications/cancelled", { requestId: run.id });
+      const answered = await Promise.race([run.then(() => true), sleep(5000).then(() => false)]);
+      assert.equal(answered, false, "a canceled call got an answer");
+      assert.ok(await until(() => !tree.some(isAlive), 5000), `left running: ${tree.filter(isAlive).join(" ")}`);
+      // The server carries on.
+      const r = (await call("tools/call", { name: "scene_check", arguments: { dir: scene, draw: false } })).result;
+      assert.notEqual(r.isError, true, JSON.stringify(r));
+      assert.match(r.content[0].text, /^ok: /);
+    }, { timeout: 300000 });
+  });
+
+  await test("the MCP server's scene_pack and scene_still report progress (pack --verbose) and name the folder", async () => {
+    const scene = mcpScene("mcp-pack");
+    await mcpSession(async (call, lines, { notes }) => {
+      await call("initialize", { protocolVersion: "2025-11-25" });
+      const still = (await call("tools/call", { name: "scene_still", arguments: { dir: scene, times: [1, 2], width: 320 }, _meta: { progressToken: "s" } })).result;
+      assert.notEqual(still.isError, true, JSON.stringify(still).slice(0, 500));
+      assert.equal(still.content.filter((c) => c.type === "image").length, 2);
+      assert.equal(still.content[0].text, `t = 1 s\nFolder: ${scene} (from the dir argument)`);
+      assert.deepEqual(progressOf(notes, "s").map(stepOf).filter((s) => s.startsWith("t =")), ["t = 1 s", "t = 2 s"]);
+      const pack = (await call("tools/call", { name: "scene_pack", arguments: { dir: scene }, _meta: { progressToken: "p" } })).result;
+      assert.notEqual(pack.isError, true, JSON.stringify(pack).slice(0, 2000));
+      assert.match(pack.content[0].text, /packed .*starter-scene-.*\.mmscene/);
+      assert.doesNotMatch(pack.content[0].text, /^\s*… /m, "the step lines stay out of the text");
+      assert.ok(pack.content[0].text.endsWith(`\nFolder: ${scene} (from the dir argument)`));
+      const steps = progressOf(notes, "p").map(stepOf);
+      for (const s of ["load", "start the browser", "still", "pack: still", "pack: write"]) assert.ok(steps.includes(s), `no "${s}" in ${steps.join(", ")}`);
+    }, { cwd: "/", timeout: 600000 });
+  });
+
+  await test("the MCP server stops a running check's children when stdin closes", async () => {
+    const scene = mcpScene("mcp-shutdown");
+    await mcpSession(async (call, lines, { notes, mcp, exited }) => {
+      await call("initialize", { protocolVersion: "2025-11-25" });
+      call("tools/call", { name: "scene_check", arguments: { dir: scene }, _meta: { progressToken: "z" } });
+      assert.ok(await until(() => progressOf(notes, "z").some((m) => stepOf(m) === "still"), 120000), "no drawing step");
+      const tree = processTree(mcp.pid);
+      const t0 = Date.now();
+      mcp.stdin.end();
+      const code = await Promise.race([exited, sleep(15000 + 5000).then(() => "late")]);
+      assert.notEqual(code, "late", "the server didn't exit within the drain window and 5 s");
+      assert.ok(Date.now() - t0 < 20000);
+      assert.ok(await until(() => !tree.some(isAlive), 2000), `left running: ${tree.filter(isAlive).join(" ")}`);
+    }, { timeout: 300000 });
+  });
 }
 
+inDraw = false;
+if (requireDraw && drawSkipped.length) { console.log(`FAIL MM_SDK_REQUIRE_DRAW=1 and ${drawSkipped.length} drawing test(s) skipped: ${drawSkipped.join("; ")}`); process.exitCode = 1; }
+if (requireDraw && !drawRan && (!SHARD || drawMine)) { console.log("FAIL MM_SDK_REQUIRE_DRAW=1 and no drawing test ran"); process.exitCode = 1; }
+
 rmSync(tmp, { recursive: true, force: true });
-console.log(`${n} passed, ${skipped} skipped${process.exitCode ? ", some failed" : ""}`);
+console.log(`${n} passed, ${skipped} skipped, draw: ${drawRan} ran${process.exitCode ? ", some failed" : ""}`);
+if (SHARD) console.log(`shard ${SHARD.i + 1}/${SHARD.n}: ${mine} of ${seen} tests`);

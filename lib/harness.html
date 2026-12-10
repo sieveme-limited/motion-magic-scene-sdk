@@ -43,8 +43,8 @@
   }
   // On a GPU, GPU_TABLES is defined, as VULKAN is where the app's Metal is converted: a scene may then look up large
   // constant tables (smoke's noise) as the app does, which software GL (SwiftShader) gives up on. The cost checks then
-  // time what the app draws: smoke, which works its noise out in WebGL as reference smoke does, measured 1.00x the
-  // reference by construction, and 0.6x with its tables (the app's --bench: 0.44x).
+  // time what the app draws: smoke, which works its noise out in WebGL as the reference (smoke as drawn before
+  // 2026-10-19, which the SDK's yardstick is measured equal to) does, measured 1.00x it by construction, and 0.6x with its tables (the app's --bench: 0.44x).
   const softwareGL = /swiftshader|llvmpipe|software/i.test((() => { const x = gl.getExtension("WEBGL_debug_renderer_info"); return x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); })());
   const FS_TOP = `#version 300 es\n${softwareGL ? "" : "#define GPU_TABLES 1\n"}precision highp float;\nout vec4 outColor;\n`;
   function link(vs, fs) {

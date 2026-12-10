@@ -45,7 +45,7 @@ void main() {
   float music = 0.0; // a Music scene draws from the music here (mm-scene new --type music fills it in)
 
   // Two layers of slow warp, each moving round its own circle (whole turns per period, so the loop closes; about
-  // smoke's pace, which is Josh's: calm, never pulling the eye).
+  // smoke's pace: calm, never pulling the eye).
   float w = noise(vec3(uv * 1.4 + c1, c3.x)) + 0.5 * noise(vec3(uv * 2.9 - c3, c1.y + 4.0));
   float bands = 0.5 + 0.5 * sin((uv.y + 0.35 * w) * u_bands * TAU * 0.5 + TAU * u_phase * 16.0);
   bands = smoothstep(0.15 - 0.12 * music, 0.95 - 0.3 * music, bands);
